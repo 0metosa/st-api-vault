@@ -5,6 +5,10 @@ export const isCompact = () => matchMedia('(max-width: 768px)').matches;
 // No hover and a finger for a pointer: there is no keyboard shortcut to advertise.
 export const isTouch = () => matchMedia('(hover: none) and (pointer: coarse)').matches;
 
+// Short landscape windows can be under 200px tall. Allow room for the header
+// and one control, but keep ignoring transient near-zero WebView measurements.
+const MIN_VIEWPORT_HEIGHT = 120;
+
 /**
  * Keeps two CSS variables in step with what is actually on screen:
  *   --avm-vh  1% of the visible height. Used instead of dvh, which older Android browsers and WebViews
@@ -30,7 +34,7 @@ export function trackViewport() {
         // background). A sheet sized from that is invisible while its dark backdrop still covers the page,
         // so such readings fall back to the last good one or the screen height.
         let h = document.documentElement.clientHeight || innerHeight;
-        if (!(h >= 200)) h = lastH || Math.max(document.documentElement.clientHeight || 0, screen?.height || 0, 480);
+        if (!(h >= MIN_VIEWPORT_HEIGHT)) h = lastH || Math.max(document.documentElement.clientHeight || 0, screen?.height || 0, 480);
         lastH = h;
         root.setProperty('--avm-vh', `${h / 100}px`);
         // Pinch zoom also shrinks the visual viewport; that is not a keyboard.
@@ -70,7 +74,7 @@ export function createFab({ onTap, getPos, setPos, getSize = () => 48 }) {
         // On zoomable mobile pages innerWidth can include overflow outside the layout viewport.
         const w = document.documentElement.clientWidth || innerWidth;
         const h = document.documentElement.clientHeight || innerHeight;
-        if (w >= 120 && h >= 200) lastView = { width: w, height: h };
+        if (w >= 120 && h >= MIN_VIEWPORT_HEIGHT) lastView = { width: w, height: h };
         return lastView || { width: Math.max(320, w || 0), height: Math.max(480, h || 0) };
     };
     const position = () => {

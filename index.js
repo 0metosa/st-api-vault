@@ -2595,6 +2595,7 @@ async function probe(profile) {
 // src/sheet.js
 var isCompact = () => matchMedia("(max-width: 768px)").matches;
 var isTouch = () => matchMedia("(hover: none) and (pointer: coarse)").matches;
+var MIN_VIEWPORT_HEIGHT = 120;
 var refreshViewport = () => {
 };
 function syncViewport() {
@@ -2606,7 +2607,7 @@ function trackViewport() {
   let lastH = 0;
   const update = () => {
     let h = document.documentElement.clientHeight || innerHeight;
-    if (!(h >= 200)) h = lastH || Math.max(document.documentElement.clientHeight || 0, screen?.height || 0, 480);
+    if (!(h >= MIN_VIEWPORT_HEIGHT)) h = lastH || Math.max(document.documentElement.clientHeight || 0, screen?.height || 0, 480);
     lastH = h;
     root2.setProperty("--avm-vh", `${h / 100}px`);
     let kb = vv && vv.scale <= 1.01 ? Math.round(h - vv.height - vv.offsetTop) : 0;
@@ -2635,7 +2636,7 @@ function createFab({ onTap, getPos, setPos, getSize = () => 48 }) {
   const viewport = () => {
     const w = document.documentElement.clientWidth || innerWidth;
     const h = document.documentElement.clientHeight || innerHeight;
-    if (w >= 120 && h >= 200) lastView = { width: w, height: h };
+    if (w >= 120 && h >= MIN_VIEWPORT_HEIGHT) lastView = { width: w, height: h };
     return lastView || { width: Math.max(320, w || 0), height: Math.max(480, h || 0) };
   };
   const position = () => {
@@ -5421,7 +5422,7 @@ function verifyMobileLayer() {
   cancelAnimationFrame(layerCheck);
   layerCheck = requestAnimationFrame(() => {
     if (!isCompact() || !root.classList.contains("is-open") || document.hidden) return;
-    const close = root.querySelector('[data-act="close"]');
+    const close = modelSheetOpen() ? modelSheet.querySelector('[data-act="model-close"]') : root.querySelector('[data-act="close"]');
     const r = close.getBoundingClientRect();
     const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
     const visible = (el) => Number(getComputedStyle(el).opacity) > 0 && getComputedStyle(el).visibility === "visible";
@@ -5542,6 +5543,7 @@ function openPanel2() {
   updateFab();
 }
 function closePanel() {
+  closeModelMenu();
   root.classList.remove("is-open");
   root.setAttribute("aria-hidden", "true");
   root.style.transform = "";

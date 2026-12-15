@@ -153,7 +153,7 @@ dialog.avm-capture-layer[open] {
 .avm-panel-layer > .avm-panel,
 .avm-panel-layer > .avm-panel-backdrop { pointer-events: auto; }
 
-/* Themes (美化) often style every <dialog> or <aside>: centred boxes, fade-out animations, opacity 0.
+/* Themes (美化) often restyle dialogs and regions: centred boxes, fade-out animations, opacity 0.
    On this layer that hid the panel while its dark backdrop stayed. verifyMobileLayer() moves the panel out
    when it notices; pinning the open layer here keeps it from being hidden in the first place, including
    by animations, which finish after that check has already passed. */
@@ -181,7 +181,7 @@ dialog.avm-root.avm-panel-layer[open] {
     overflow: visible !important;
 }
 
-aside.avm-root.avm-panel.is-open {
+.avm-root.avm-panel.is-open {
     display: flex !important;
     visibility: visible !important;
     opacity: 1 !important;
@@ -1892,9 +1892,10 @@ aside.avm-root.avm-panel.is-open {
         bottom: calc(var(--avm-kb, 0px) + var(--avm-sheet-bottom, 0px));
         width: auto;
         height: calc(var(--avm-vh, 1vh) * 88 - var(--avm-kb, 0px));
-        max-height: calc(var(--avm-vh, 1vh) * 100 - var(--avm-kb, 0px) - 12px);
-        /* Never collapse to nothing under a stale viewport reading while the dark backdrop is up. */
-        min-height: min(320px, 70vh);
+        --avm-panel-limit: calc(var(--avm-vh, 1vh) * 100 - var(--avm-kb, 0px) - 12px);
+        max-height: var(--avm-panel-limit);
+        /* A minimum larger than the available space would push Close above the screen. */
+        min-height: min(320px, 70vh, var(--avm-panel-limit));
         border-left: 0;
         border-top: 1px solid var(--avm-line);
         border-radius: 20px 20px 0 0;
@@ -1937,6 +1938,13 @@ aside.avm-root.avm-panel.is-open {
 
     .avm-brand-sub {
         display: none;
+    }
+
+    /* Prevent a theme's global button minimum from pushing Close offscreen. */
+    .avm-root.avm-fab,
+    .avm-panel .avm-head-actions > .avm-icon-btn,
+    .avm-panel .avm-subhead > .avm-icon-btn {
+        min-width: 0 !important;
     }
 
     /* Finger-sized targets. */

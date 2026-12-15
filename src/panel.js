@@ -1494,7 +1494,10 @@ function verifyMobileLayer() {
     cancelAnimationFrame(layerCheck);
     layerCheck = requestAnimationFrame(() => {
         if (!isCompact() || !root.classList.contains('is-open') || document.hidden) return;
-        const close = root.querySelector('[data-act="close"]');
+        // On rotation the model picker can already cover the editor. Check its own Back button.
+        const close = modelSheetOpen()
+            ? modelSheet.querySelector('[data-act="model-close"]')
+            : root.querySelector('[data-act="close"]');
         const r = close.getBoundingClientRect();
         const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
         const visible = el => Number(getComputedStyle(el).opacity) > 0 && getComputedStyle(el).visibility === 'visible';
@@ -1630,6 +1633,7 @@ export function openPanel() {
 }
 
 export function closePanel() {
+    closeModelMenu();
     root.classList.remove('is-open');
     root.setAttribute('aria-hidden', 'true');
     root.style.transform = '';
