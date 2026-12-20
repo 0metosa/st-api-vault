@@ -12,7 +12,7 @@ import { st } from './st.js';
 import { captureEnabled, offerCaptures } from './capture.js';
 // Phones get a bottom sheet instead of a dropdown, and no refocusing that would pop the keyboard back up.
 import { isCompact, isTouch, swipeToClose } from './sheet.js';
-import { esc, maskKey, hostOf, colorFor, initials, searchProfiles, sortProfiles, findProfileByPair, sameUrl, guessName, hashKey, tagList, tagBarHtml } from './vault.js';
+import { esc, maskKey, hostOf, colorFor, initials, searchProfiles, sortProfiles, findProfileByPair, sameUrl, guessName, hashKey, tagList, tagBarHtml, sourceNamesHtml } from './vault.js';
 
 const TITLE = '通用钥匙API管理器';
 // ST's own key inputs offer saved secret ids (UUIDs) in a datalist; those are not keys.
@@ -701,7 +701,7 @@ function ensurePop() {
             </div>
             <label class="avm-search">
                 <i class="fa-solid fa-magnifying-glass"></i>
-                <input type="text" placeholder="搜索名称、地址、标签" autocomplete="off" spellcheck="false" aria-label="搜索配置">
+                <input type="text" placeholder="搜索名称、备注等" autocomplete="off" spellcheck="false" aria-label="搜索名称、备注、地址、模型或标签">
             </label>
             <div class="avm-pop-tags"></div>
         </div>
@@ -797,7 +797,7 @@ function renderPopList() {
         const sub = `${hostOf(p.url) || '无地址'} · ${maskKey(p.key) || p.keyHint || '无密钥'}`;
         return `<div class="avm-row${disabled ? ' is-disabled' : ''}${i === popIndex && !disabled ? ' is-active' : ''}" data-id="${esc(p.id)}" role="option" aria-selected="${i === popIndex && !disabled}">
             <span class="avm-avatar" style="--c:${colorFor(p.name)}">${esc(initials(p.name))}</span>
-            <span class="avm-row-text"><span class="avm-row-name">${esc(p.name)}</span><span class="avm-row-sub">${esc(sub)}</span></span>
+            <span class="avm-row-text"><span class="avm-row-name">${esc(p.name)}</span>${sourceNamesHtml(p)}<span class="avm-row-sub">${esc(sub)}</span></span>
             ${p.id === boundId ? '<span class="avm-badge is-accent">已绑定</span>' : ''}
         </div>`;
     };

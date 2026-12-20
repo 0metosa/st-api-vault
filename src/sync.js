@@ -8,12 +8,11 @@ import { st } from './st.js';
 import { proxy } from './proxy.js';
 import { offerCaptures, captureEnabled } from './capture.js';
 import { scanExtensionSettings, readAt, writeAt } from './scan.js';
-import { hashKey, findProfileByPair, extImportRef, extRefId, proxyHash, urlIdentity, sameUrl } from './vault.js';
+import { modelTargets, scanModelTargets, isModelProfile, findModelProfile, modelUsesSecret, savedTarget, targetSource } from './model-targets.js';
+import { hashKey, findProfileByPair, extImportRef, extRefId, proxyHash, urlIdentity, sameUrl, maskKey, niceLabel } from './vault.js';
 
 const ST_SOURCE = '酒馆';
 const PROXY_SOURCE = '反向代理';
-// ST labels new secrets with a timestamp; those make poor profile names.
-const DATE_LABEL = /^\d{1,4}[/.\-年]\d{1,2}/;
 
 let ctx = null;
 let busyUntil = 0;
@@ -71,7 +70,7 @@ async function discoverForCapture(sources) {
     if (sources.state !== null) secretsPrimed = true;
     if (sources.presets.list !== null) proxiesPrimed = true;
     if (!fresh.state && !fresh.presets.list.length && !fresh.extensions.length) return;
-    const { items } = await collectCandidates(fresh);
+    const { items } = await collectCandidates({ ...fresh, includeModels: false });
     offerCaptures(items.filter(it => !it.existing && !it.removed && (it.key || it.keyHint || it.url)));
 }
 
@@ -89,13 +88,13 @@ export async function saveCaptured(groups) {
         ]);
         const extensions = saved.some(it => it.extRefs.length) ? scanExtensionSettings(ctx.extensionSettings) : [];
         const sources = selectSources({ state, presets: { list }, extensions }, ref => selectedRefs.has(ref));
-        const { items } = await collectCandidates(sources);
+        const { items } = await collectCandidates({ ...sources, includeModels: false });
         if (!captureEnabled()) return 0;
         const removed = new Set(store.settings.removedRefs);
         const eligible = items.filter(it => {
             const original = selectedRefs.get(it.ref);
             return original && !it.removed && !it.sourceRefs.some(ref => removed.has(ref))
-                && (!it.stRef || (it.keyHint === original.keyHint && urlIdentity(it.url) === urlIdentity(original.url)));
+                && (!it.stRef || (it.key === original.key && it.keyHint === original.keyHint && urlIdentity(it.url) === urlIdentity(original.url)));
         });
         if (eligible.length) added = importItems(eligible).added;
     }
@@ -108,7 +107,6 @@ export async function saveCaptured(groups) {
 }
 
 const refKey = r => `${r.key}:${r.id}`;
-const niceLabel = l => (l && !DATE_LABEL.test(l) ? l : '');
 
 function requireLiveProfile(p, sourceRef) {
     if (store.get(p.id) === p) return;
@@ -121,6 +119,11 @@ function requireLiveProfile(p, sourceRef) {
 }
 
 export function isActiveInST(p) {
+    // Several saved models may share a secret or a proxy. Keep their switch buttons usable.
+    if (isModelProfile(p)) {
+        if (p.model && st.currentModel() !== p.model) return false;
+        if (p.stRef?.key === 'api_key_custom' && !sameUrl(p.url, ctx.chatCompletionSettings?.custom_url)) return false;
+    }
     if (p.proxyRef && !p.proxyMissing && activeProxy && p.proxyRef.name === activeProxy && st.proxyInUse()) return true;
     // Each provider may have an active key even while ST is using a different provider.
     return !!p.stRef && !p.stMissing && activeRefs.has(refKey(p.stRef)) && st.usesSecretSlot(p.stRef.key);
@@ -171,6 +174,8 @@ function importIndex() {
         if (outOfOrder) bucket.sort((a, b) => position.get(a) - position.get(b));
     };
     const index = (p, keyChanged = true, refChanged = true) => {
+        // A regular connection profile can point to the same key on a different server.
+        if (isModelProfile(p)) return;
         if (!position.has(p)) position.set(p, position.size);
         if (keyChanged && p.key) add(byKey, p.key, p);
         if (refChanged && p.stRef) add(byRef, refKey(p.stRef), p);
@@ -178,8 +183,10 @@ function importIndex() {
     for (const p of store.profiles) index(p);
     return {
         index,
-        linked: ref => byRef.get(ref)?.find(p => p.stRef && refKey(p.stRef) === ref),
-        pair: (key, url) => findProfileByPair(byKey.get(key?.trim()) || [], key, url),
+        proxy: r => store.profiles.find(p => !isModelProfile(p) && p.proxyRef?.name === r.name)
+            || store.profiles.find(p => !isModelProfile(p) && p.proxyRef?.hash === r.hash),
+        linked: ref => byRef.get(ref)?.find(p => !isModelProfile(p) && p.stRef && refKey(p.stRef) === ref),
+        pair: (key, url) => findProfileByPair(byKey.get(key?.trim())?.filter(p => !isModelProfile(p)) || [], key, url),
     };
 }
 
@@ -232,15 +239,43 @@ function connectionProfileNames() {
     return map;
 }
 
-/** Everything importable right now: ST secrets, proxy presets, and URL/key pairs in other extensions. */
-export async function collectCandidates({ state, extensions, presets } = {}) {
+/** Model targets are offered on manual scans only. Background jobs pass filtered source snapshots. */
+export async function collectCandidates({ state, extensions, presets, includeModels = true } = {}) {
     const canView = state !== null && await st.canView();
-    const items = [];
     const cm = connectionProfileNames();
+    const targets = includeModels ? modelTargets(ctx.extensionSettings) : [];
+    let secrets = [], readFailed = false;
+    try {
+        if (state !== null) secrets = await st.candidates(state);
+    } catch (err) {
+        if (!targets.length) throw err;
+        readFailed = true;
+    }
+    let proxyList = presets?.list || [], selected = presets?.selected;
+    if (!presets) {
+        try {
+            proxyList = await proxy.list();
+            selected = await proxy.selectedName();
+        } catch (err) {
+            console.warn('[API Vault] proxy preset scan failed', err);
+        }
+    }
+    const items = targets.length ? scanModelTargets(targets, secrets, proxyList, canView, readFailed) : [];
+    const coveredSecrets = new Set(), coveredProxies = new Set();
+    for (const it of items) {
+        if (it.secretSource) coveredSecrets.add(it.secretSource);
+        if (it.blocked) continue;
+        it.existing = findModelProfile(store.profiles, it);
+        it.upgrade = it.existing?.nameAuto && !isModelProfile(it.existing);
+        it.changed = !it.existing && store.profiles.some(p => p.importRefs.includes(it.ref));
+        if (it.proxyRef) coveredProxies.add(it.proxyRef.name);
+    }
 
     // A masked group is a display group only. Keep each id independently selectable.
     const groups = new Map();
-    for (const c of state === null ? [] : await st.candidates(state)) {
+    for (const c of secrets) {
+        // Do not propose a second generic copy with the currently open custom URL.
+        if (coveredSecrets.has(refKey(c)) && (!cm.has(c.id) || (c.key === 'api_key_custom' && !cm.get(c.id).url))) continue;
         const raw = canView && !c.value.includes('*') ? c.value : '';
         const url = urlIdentity(cm.get(c.id)?.url || c.url);
         const id = JSON.stringify([c.key, url, raw ? 'exact' : 'mask', raw || c.value]);
@@ -253,17 +288,19 @@ export async function collectCandidates({ state, extensions, presets } = {}) {
     const addSecret = (c, list, choiceGroup = null) => {
         const raw = canView && !c.value.includes('*') ? c.value : '';
         const named = cm.get(c.id);
-        const realName = niceLabel(c.label) || named?.name || '';
+        const label = niceLabel(c.label, c.value);
+        const realName = (label !== c.name && label) || named?.name || label;
         const item = {
             ref: `${c.key}:${c.id}`,
             source: ST_SOURCE,
             provider: c.name,
             name: realName || c.name,
+            connectionName: named?.name || '',
             realName,
             label: c.label,
             url: named?.url || c.url || '',
             key: raw,
-            keyHint: c.value,
+            keyHint: c.value.includes('*') ? c.value : maskKey(c.value),
             stRef: { key: c.key, id: c.id },
             proxyRef: null,
             extRefs: [],
@@ -286,8 +323,8 @@ export async function collectCandidates({ state, extensions, presets } = {}) {
     }
 
     try {
-        const selected = presets ? presets.selected : await proxy.selectedName();
-        for (const pr of (presets ? presets.list || [] : await proxy.list())) {
+        for (const pr of proxyList) {
+            if (coveredProxies.has(pr.name)) continue;
             const hash = proxyHash(pr.url, pr.password);
             items.push({
                 ref: `proxy:${hash}`,
@@ -302,9 +339,7 @@ export async function collectCandidates({ state, extensions, presets } = {}) {
                 proxyRef: { name: pr.name, hash },
                 extRefs: [],
                 active: pr.name === selected,
-                existing: store.profiles.find(p => p.proxyRef?.name === pr.name)
-                    || store.profiles.find(p => p.proxyRef?.hash === hash)
-                    || lookup.pair(pr.password, pr.url),
+                existing: lookup.proxy({ name: pr.name, hash }) || lookup.pair(pr.password, pr.url),
             });
         }
     } catch (err) {
@@ -338,7 +373,7 @@ export async function collectCandidates({ state, extensions, presets } = {}) {
         it.sourceRefs ??= [it.ref];
         it.removed = !it.existing && it.sourceRefs.some(r => removed.has(r) || seen.has(r));
     }
-    return { canView, items };
+    return { canView, items, readFailed };
 }
 
 /** Imports candidates. Ones that match an existing profile only fill its gaps, so nothing is duplicated. */
@@ -354,15 +389,38 @@ function applyImport(items) {
     let linked = 0;
 
     for (const it of items) {
+        if (it.blocked) continue;
         const sourceRefs = it.sourceRefs || [it.ref];
         for (const r of sourceRefs) {
             seen.add(r);
             removed.delete(r);
         }
-        // Earlier items in this same batch may already have created or completed a profile.
-        const p = (it.stRef && lookup.linked(refKey(it.stRef)))
-            || (it.proxyRef && store.profiles.find(p => p.proxyRef?.name === it.proxyRef.name || p.proxyRef?.hash === it.proxyRef.hash))
-            || lookup.pair(it.key, it.url);
+        // Treat a saved model as an independent snapshot. Re-importing should never mix an
+        // edited URL with a key from a newer snapshot, or collapse siblings by credential.
+        if (it.model) {
+            if (it.secretSource) seen.add(it.secretSource);
+            if (it.proxyRef) seen.add('proxy:' + it.proxyRef.hash);
+            const existing = findModelProfile(store.profiles, it);
+            if (existing) {
+                const patch = { id: existing.id };
+                if (existing.nameAuto && !isModelProfile(existing)) {
+                    Object.assign(patch, { name: it.name, nameAuto: false, model: it.model,
+                        syncTarget: existing.syncTarget || it.stRef?.key || '',
+                        importRefs: [...existing.importRefs, it.ref] });
+                }
+                if (existing.connectionName !== it.name) patch.connectionName = it.name;
+                if (it.stRef && existing.stLabel !== it.label) patch.stLabel = it.label || '';
+                if (it.stRef && existing.stMissing) patch.stMissing = false;
+                if (Object.keys(patch).length > 1) {
+                    store.upsert(patch);
+                    linked++;
+                }
+                continue;
+            }
+        }
+        const p = !it.model && ((it.stRef && lookup.linked(refKey(it.stRef)))
+            || (it.proxyRef && lookup.proxy(it.proxyRef))
+            || lookup.pair(it.key, it.url));
         if (p) {
             const patch = { id: p.id };
             const knownRefs = new Set(p.importRefs);
@@ -372,6 +430,10 @@ function applyImport(items) {
                 patch.stLabel = it.label || '';
                 patch.stMissing = false;
                 if (p.key) patch.syncedHash = hashKey(p.key);
+            }
+            if (it.stRef && (patch.stRef || refKey(it.stRef) === refKey(p.stRef))) {
+                if (it.connectionName !== p.connectionName) patch.connectionName = it.connectionName;
+                if (p.stLabel !== it.label) patch.stLabel = it.label || '';
             }
             if (it.proxyRef && (!p.proxyRef || p.proxyMissing)) {
                 patch.proxyRef = it.proxyRef;
@@ -397,6 +459,8 @@ function applyImport(items) {
         }
         const created = store.upsert({
             name: it.name,
+            connectionName: it.model ? it.name : it.connectionName,
+            model: it.model,
             nameAuto: !it.realName,
             url: it.url,
             key: it.key,
@@ -406,11 +470,11 @@ function applyImport(items) {
             stLabel: it.label || '',
             proxyRef: it.proxyRef,
             // Empty = "用于酒馆" goes through a proxy preset. Masked-only secrets fall back to their slot in syncToST.
-            syncTarget: '',
+            syncTarget: it.model && it.stRef ? it.stRef.key : '',
             syncedHash: it.key && it.stRef ? hashKey(it.key) : '',
             extRefs: it.extRefs || [],
             // Only "酒馆" / "反向代理" make useful tags; a plugin's settings id ("st-chatu8") does not.
-            tags: [ST_SOURCE, PROXY_SOURCE].includes(it.source) ? [it.source] : [],
+            tags: it.model ? [ST_SOURCE] : [ST_SOURCE, PROXY_SOURCE].includes(it.source) ? [it.source] : [],
         });
         claimExtRefs(created, it.extRefs);
         lookup.index(created);
@@ -429,7 +493,7 @@ export async function autoImport({ silent = false, sources } = {}) {
         scheduleSync({ secrets: sources?.state !== null, discover: true });
         return;
     }
-    const { items } = await collectCandidates(sources);
+    const { items } = await collectCandidates({ ...sources, includeModels: false });
     if (!store.options.autoImport) return;
     const seen = new Set(store.settings.seenRefs);
     const removed = new Set(store.settings.removedRefs);
@@ -503,7 +567,7 @@ async function reconcileProxies(snapshot) {
             // Gone under its old name: if the same URL + password sits under a new name, it was renamed in ST.
             pr = presets.find(x => proxyHash(x.url, x.password) === p.proxyRef.hash && !taken(x.name));
             if (pr) {
-                if (p.nameAuto || p.name === p.proxyRef.name) {
+                if (!isModelProfile(p) && (p.nameAuto || p.name === p.proxyRef.name)) {
                     p.name = pr.name;
                     p.nameAuto = false;
                 }
@@ -596,15 +660,16 @@ export async function reconcile({ state: snapshot, presets, extensions } = {}) {
             }
             // Renamed in ST's own key manager: adopt the new label as the profile name.
             if ((s.label || '') !== p.stLabel) {
-                if (niceLabel(s.label) && (p.stLabel || p.nameAuto)) {
+                if (!isModelProfile(p) && niceLabel(s.label, s.value) && (p.name === p.stLabel || p.nameAuto)) {
                     p.name = s.label;
                     p.nameAuto = false;
                 }
                 p.stLabel = s.label || '';
                 changed = true;
             }
-            if (s.value && s.value !== p.keyHint) {
-                p.keyHint = s.value;
+            const hint = s.value?.includes('*') ? s.value : maskKey(s.value);
+            if (hint && hint !== p.keyHint) {
+                p.keyHint = hint;
                 changed = true;
             }
         }
@@ -715,8 +780,9 @@ async function pushToProxy(p) {
         throw new Error('酒馆里的代理地址或密钥已经变化，请刷新酒馆页面并确认最新配置后再应用');
     }
     const hash = proxyHash(p.url, p.key);
-    if (hash === p.proxyRef.hash && p.name === p.proxyRef.name) return false;
-    const r = await proxy.update(p.proxyRef.name, { name: p.name, url: p.url, password: p.key });
+    const name = isModelProfile(p) ? p.proxyRef.name : p.name;
+    if (hash === p.proxyRef.hash && name === p.proxyRef.name) return false;
+    const r = await proxy.update(p.proxyRef.name, { name, url: p.url, password: p.key });
     if (!r) throw new Error('无法更新关联的代理预设，配置尚未应用');
     p.proxyRef = { name: r.name, hash: proxyHash(r.url, r.password) };
     return true;
@@ -744,7 +810,7 @@ async function pushKeyToST(p) {
     store.settings.seenRefs.push(`${slot}:${newId}`);
     // writeSecret activates the new value; put ST's previous active key back if this one was not it.
     const prevActive = !wasActive && [...activeRefs].find(r => r.startsWith(`${slot}:`));
-    await st.remove(slot, oldId);
+    if (!modelUsesSecret(ctx.extensionSettings, slot, oldId)) await st.remove(slot, oldId);
     if (prevActive) await st.rotate(slot, prevActive.slice(slot.length + 1));
     p.stRef = { key: slot, id: newId };
     p.stLabel = p.name;
@@ -775,7 +841,7 @@ export async function pushProfile(profile, { isNew = false } = {}) {
         if (keyChanged) {
             await pushKeyToST(p);
             done.push(`酒馆「${st.providerName(p.stRef.key)}」的密钥`);
-        } else if (p.name !== p.stLabel) {
+        } else if (!isModelProfile(p) && p.name !== p.stLabel) {
             await st.rename(p.stRef.key, p.stRef.id, p.name);
             p.stLabel = p.name;
             done.push('酒馆里的名称');
@@ -807,11 +873,16 @@ export async function pushProfile(profile, { isNew = false } = {}) {
 export async function syncToST(profile, target, { remember = true } = {}) {
     const p = store.get(profile.id) || profile;
     requireLiveProfile(p);
+    const saved = savedTarget(ctx.extensionSettings, p);
+    if (!target && saved?.mode === 'tc') throw new Error('请在酒馆的「API 连接配置」里切换文本补全模型');
+    if (!target && saved && p.proxyRef && targetSource(saved) !== ctx.chatCompletionSettings?.chat_completion_source) {
+        throw new Error('当前聊天补全来源与保存的模型不同，请先在酒馆的「API 连接配置」里切换来源');
+    }
     // A key imported from secrets.json with only a mask cannot become a proxy preset; switch its slot instead.
     const maskedOnly = !p.key && p.stRef && !p.stMissing ? p.stRef.key : '';
     // ST on "自定义（兼容 OpenAI）": fill its own URL + key there and keep the source, rather than switching
     // ST to OpenAI just to use a proxy preset. Only for the default route; an explicit slot choice still wins.
-    const followCustom = !target && !p.syncTarget && p.key && p.url ? st.keepsOwnUrl() : '';
+    const followCustom = !target && !p.syncTarget && p.key && p.url && !isModelProfile(p) ? st.keepsOwnUrl() : '';
     const slotTarget = target || (p.syncTarget && p.syncTarget !== 'none' ? p.syncTarget : '') || maskedOnly || followCustom;
 
     // Default: use it through a reverse proxy preset, which is how relays are set up in ST.
@@ -837,8 +908,8 @@ export async function syncToST(profile, target, { remember = true } = {}) {
 
     const slot = slotTarget;
     busyUntil = Date.now() + 3000;
-    const key = await resolveKey(p);
     const linked = p.stRef?.key === slot && !p.stMissing;
+    const key = linked && isModelProfile(p) ? p.key : await resolveKey(p);
     // A pick into ST's own key box is a one-off: the profile's "在酒馆里怎么用" choice stays as it was.
     const syncTarget = remember && !followCustom ? slot : p.syncTarget;
     const unchanged = linked && (!key || p.syncedHash === hashKey(key));
@@ -861,7 +932,7 @@ export async function syncToST(profile, target, { remember = true } = {}) {
         if (!id) throw new Error('酒馆没有接受这个密钥');
         requireLiveProfile(p, slot + ':' + id);
         // The old copy of this profile in the same slot is now stale.
-        if (linked) await st.remove(slot, p.stRef.id).catch(() => {});
+        if (linked && !modelUsesSecret(ctx.extensionSettings, slot, p.stRef.id)) await st.remove(slot, p.stRef.id).catch(() => {});
         requireLiveProfile(p, slot + ':' + id);
         store.upsert({ id: p.id, syncTarget, stLabel: p.name, stMissing: false });
         store.markSynced(p.id, { key: slot, id });

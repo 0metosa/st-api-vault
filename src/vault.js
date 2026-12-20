@@ -110,6 +110,8 @@ export function createProfile(p = {}) {
         stRef: p.stRef && typeof p.stRef.key === 'string' ? { key: p.stRef.key, id: p.stRef.id ?? null } : null,
         // last label seen on the ST secret, so a rename in ST can be told apart from a rename here
         stLabel: str(p.stLabel),
+        // The saved connection name can differ from a local title and a shared key's label.
+        connectionName: str(p.connectionName),
         stMissing: !!p.stMissing,
         // ST reverse proxy preset this profile mirrors; hash of url+password tells a rename in ST from a delete
         proxyRef: p.proxyRef && typeof p.proxyRef.name === 'string' ? { name: p.proxyRef.name, hash: str(p.proxyRef.hash) } : null,
@@ -266,11 +268,40 @@ export function findDuplicate(profiles, { url, key }) {
     return profiles.find(p => !p.key && sameUrl(p.url, url)) || null;
 }
 
+// The host uses a localized date/time as its default label. Keep dated names like "2026-12 主力卡".
+const AUTO_DATE = /^(?:\d{4}[/.-]\d{1,2}[/.-]\d{1,2}|\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4}|\d{4}年\d{1,2}月\d{1,2}日)(?:[,，]?\s*(?:上午|下午|中午|早上|凌晨|晚上|am|pm)?\s*\d{1,2}:\d{2}(?::\d{2})?(?:\s*[ap]m)?)?$/i;
+export function niceLabel(value, key = '') {
+    const label = str(value);
+    if (AUTO_DATE.test(label) || (key && label.includes(key)) || /\bsk-[\w-]{16,}/i.test(label)) return '';
+    return label;
+}
+
+// Use only the label of the exact linked secret. TT labelSnapshot can include a key value.
+export function sourceNames(p) {
+    const seen = new Set([str(p.name)]);
+    const names = [];
+    const add = (title, value) => {
+        if (!value || seen.has(value)) return;
+        seen.add(value);
+        names.push([title, value]);
+    };
+    add('保存名', str(p.connectionName));
+    if (p.stRef && !p.stMissing) add('密钥备注', niceLabel(p.stLabel ?? p.label, p.key));
+    if (p.proxyRef && !p.proxyMissing) add('代理预设', str(p.proxyRef.name));
+    return names;
+}
+
+export function sourceNamesHtml(p) {
+    return sourceNames(p).map(([title, value]) =>
+        `<span class="avm-source-name">${title} · ${esc(value)}</span>`).join('');
+}
+
 export function searchProfiles(profiles, query) {
     const words = String(query || '').toLowerCase().split(/\s+/).filter(Boolean);
     if (!words.length) return [...profiles];
     return profiles.filter(p => {
-        const hay = `${p.name} ${p.url} ${p.model} ${p.tags.join(' ')} ${p.note}`.toLowerCase();
+        const aliases = sourceNames(p).map(([, name]) => name).join(' ');
+        const hay = `${p.name} ${aliases} ${p.url} ${p.model} ${p.tags.join(' ')} ${p.note}`.toLowerCase();
         return words.every(w => hay.includes(w));
     });
 }

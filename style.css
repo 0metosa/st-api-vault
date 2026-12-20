@@ -1423,6 +1423,22 @@ dialog.avm-root.avm-panel-layer[open] {
     background: color-mix(in srgb, var(--avm-accent) 8%, transparent);
 }
 
+.avm-model-import .avm-row-name,
+.avm-model-import .avm-row-sub {
+    white-space: normal;
+    overflow-wrap: anywhere;
+}
+
+.avm-model-import:has(input:disabled) { cursor: default; }
+
+.avm-source-name {
+    display: block;
+    font-size: 0.88em;
+    line-height: 1.45;
+    white-space: normal;
+    overflow-wrap: anywhere;
+}
+
 .avm-dup {
     color: var(--avm-warn);
 }

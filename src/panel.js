@@ -3,6 +3,7 @@
 import { store } from './store.js';
 import { makeBackup, readBackup, restoreBackup, MAX_BACKUP_BYTES } from './backup.js';
 import { st } from './st.js';
+import { modelUsesSecret } from './model-targets.js';
 import { presetProtection } from './preset.js';
 import { collectCandidates, importItems, syncToST, resolveKey, pushProfile, reconcile, isActiveInST, linkExtensionsFor } from './sync.js';
 import { probe } from './probe.js';
@@ -10,7 +11,7 @@ import { KIND_LABEL, syncBinding, syncProfileFields } from './fill.js';
 import { isCompact, isTouch, swipeToClose, trackViewport, syncViewport, createFab, normalizeFabSize } from './sheet.js';
 import { updateState, onUpdateState, checkForUpdates, runUpdate, showChangelog, updateBadges } from './update.js';
 import {
-    esc, maskKey, hostOf, colorFor, initials, searchProfiles, sortProfiles, SORTS, normalizeSort, moveInOrder,
+    esc, maskKey, hostOf, colorFor, initials, searchProfiles, sortProfiles, SORTS, normalizeSort, moveInOrder, sourceNamesHtml,
     parseTags, parseCredentialText, findDuplicate, normalizeUrl, bindingStatus, extRefId,
     tagList, tagBarHtml, splitFavorites, hostQueues, urlIdentity,
 } from './vault.js';
@@ -191,6 +192,7 @@ function card(p, bindings) {
             <span class="avm-avatar" style="--c:${colorFor(p.name)}">${esc(initials(p.name))}</span>
             <div class="avm-card-title">
                 <div class="avm-card-name">${esc(p.name)}</div>
+                ${sourceNamesHtml(p)}
                 <div class="avm-card-host">${esc(hostOf(p.url) || '未填地址')}${p.model ? ` · ${esc(p.model)}` : ''}</div>
                 ${reviewCopies ? `<small>记录 ID · ${esc(p.stRef?.id || p.id)}</small>` : ''}
             </div>
@@ -274,7 +276,7 @@ function listView() {
         <div class="avm-toolbar">
             <label class="avm-search">
                 <i class="fa-solid fa-magnifying-glass"></i>
-                <input type="text" data-role="query" value="${esc(query)}" placeholder="搜索名称、地址、模型、标签" autocomplete="off" spellcheck="false" aria-label="搜索配置">
+                <input type="text" data-role="query" value="${esc(query)}" placeholder="搜索名称、备注等" autocomplete="off" spellcheck="false" aria-label="搜索名称、备注、地址、模型或标签">
             </label>
             <button type="button" class="avm-btn" data-act="import" title="扫描酒馆和其他插件里已保存的 API，自己选要导入哪些"><i class="fa-solid fa-magnifying-glass-plus"></i><span class="avm-hide-sm">扫描</span></button>
             <button type="button" class="avm-btn is-primary" data-act="new" title="新建配置"><i class="fa-solid fa-plus"></i><span class="avm-hide-sm">新建</span></button>
@@ -408,22 +410,28 @@ function importView() {
             return `<button type="button" class="avm-btn" data-act="open-group" data-group="${it.choiceGroup}">
                 ${esc(it.provider)} · ${esc(tail)} · 疑似重复 ${members.length} 条 · 展开</button>`;
         }
-        const status = it.existing ? '已有：' + it.existing.name : it.removed ? '已移除' : '新';
-        const label = group ? [it.label, it.stRef.id].filter(Boolean).join(' · ') : '';
-        return `<label class="avm-import-row">
-            <input type="checkbox" data-pick="${i}" ${s.picked.has(i) ? 'checked' : ''}>
+        const status = it.blocked || (it.upgrade ? '可补全' : it.changed ? '可另存'
+            : it.existing ? (it.model ? '已有' : '已有：' + it.existing.name)
+                : it.removed ? '已移除' : it.urlOnly ? '仅地址' : '新');
+        const label = group ? '记录 ID · ' + it.stRef.id : '';
+        const detail = it.model ? [it.source, hostOf(it.url) || it.provider, it.urlOnly || it.blocked ? '' : tail].filter(Boolean).join(' · ') : '';
+        return `<label class="avm-import-row${it.model ? ' avm-model-import' : ''}">
+            <input type="checkbox" data-pick="${i}" ${it.blocked ? 'disabled' : ''} ${s.picked.has(i) ? 'checked' : ''}>
             <span class="avm-avatar" style="--c:${colorFor(it.name)}">${esc(initials(it.name))}</span>
             <span class="avm-row-text">
                 <span class="avm-row-name">${esc(it.name)}${it.active ? ' · 酒馆在用' : ''}</span>
-                <span class="avm-row-sub">${esc(it.source)} · ${esc(tail)}${it.copies > 1 ? ' · 相同密钥 ' + it.copies + ' 份' : ''}</span>
+                ${sourceNamesHtml(it)}
+                ${it.model ? `<span class="avm-row-sub">${esc(it.model)}</span><span class="avm-row-sub">${esc(detail)}</span>`
+                    : `<span class="avm-row-sub">${esc(it.source)} · ${esc(tail)}${it.copies > 1 ? ' · 相同密钥 ' + it.copies + ' 份' : ''}</span>`}
                 ${label ? `<small>${esc(label)}</small>` : ''}
-            </span><span class="avm-badge">${esc(status)}</span></label>`;
+            </span><span class="avm-badge${it.blocked ? ' is-warn' : ''}">${esc(status)}</span></label>`;
     };
     return `${head}
-        ${s.canView ? '' : `<div class="avm-note"><i class="fa-solid fa-circle-info"></i><div>
-            酒馆没开 <code>allowKeysExposure</code>，酒馆里的密钥只能读到掩码。导入后可以一键切换酒馆正在用的密钥，
-            但填进其他插件需要原文：在 <code>config.yaml</code> 设为 <code>true</code> 并重启，或在配置里手动补上密钥。
-        </div></div>`}
+        ${s.readFailed ? '<p class="avm-hint">本次没能读取酒馆密钥，请重新扫描。</p>'
+            : s.canView || !s.items.some(it => it.stRef) ? '' : '<p class="avm-hint">密钥已隐藏，导入后仍可在酒馆里切换。要填入其他插件，请在管理器里补上密钥。</p>'}
+        ${!s.readFailed && s.items.some(it => it.blocked) ? '<p class="avm-hint">无法勾选的模型请先在酒馆的「API 连接配置」里检查并重新保存，再扫描。</p>' : ''}
+        ${s.items.some(it => it.upgrade) ? '<p class="avm-hint">勾选「可补全」后导入，可以给原来自动命名的配置补上保存名和模型。</p>' : ''}
+        ${s.items.some(it => it.changed) ? '<p class="avm-hint">「可另存」表示模型或连接已变。勾选导入会新增一条，保留原配置。</p>' : ''}
         <p class="avm-hint">扫描到 ${s.total} 条 · 折叠后 ${s.topRows.length} 组 · 已选 ${s.picked.size} 项</p>
         ${group ? '<button class="avm-link-btn" data-act="close-group">返回全部分组</button><p class="avm-hint">尾号相同，请按标签或记录 ID 逐项选择。</p>' : ''}
         <div class="avm-import-list">${indices.map(row).join('')}</div>
@@ -483,7 +491,7 @@ function settingsView() {
             ${row('autoSync', '改动自动同步回去', '在管理器里改了密钥、地址或名称，保存时同步更新酒馆里对应的密钥和用到它的扩展设置')}
             ${row('autoConnect', '启动后自动连接 API', '重新进入酒馆后，如果没有连上，自动按一次上次成功连接时的「连接」按钮（只在接口和来源没变时，最多试 3 次）')}
             <div class="avm-switch-row">
-                <span><b>清理酒馆里重复的密钥</b><small>酒馆「管理密钥」列表里同一个密钥存了好几份时，每组只留一份（正在用的那份优先），其余删除。需要 config.yaml 开启 allowKeysExposure 才能比对</small></span>
+                <span><b>清理酒馆里重复的密钥</b><small>每组保留一份，优先保留正在用的密钥。「仅保存模型」引用的记录也会保留。只有酒馆允许读取密钥原文时才能比对。</small></span>
                 <button type="button" class="avm-btn" data-act="dedupe-st" ${dedupeJob ? 'disabled' : ''}>${dedupeJob
                     ? `<i class="fa-solid fa-spinner fa-spin"></i>${dedupeJob.done} / ${dedupeJob.total}`
                     : '<i class="fa-solid fa-broom"></i>检查'}</button>
@@ -628,7 +636,7 @@ async function startImport() {
     importState = request;
     go('import');
     try {
-        const { canView, items } = await collectCandidates();
+        const { canView, items, readFailed } = await collectCandidates();
         if (request !== importState) return;
         const groups = new Map();
         const topRows = [];
@@ -638,7 +646,7 @@ async function startImport() {
             total += it.copies || 1;
             if (it.choiceGroup == null) {
                 topRows.push(i);
-                if (!it.existing && !it.removed) defaults.push(i);
+                if (!it.blocked && !it.urlOnly && !it.changed && !it.existing && !it.removed) defaults.push(i);
                 return;
             }
             if (!groups.has(it.choiceGroup)) {
@@ -647,7 +655,7 @@ async function startImport() {
             }
             groups.get(it.choiceGroup).push(i);
         });
-        importState = { canView, items, total, topRows, groups, defaults, picked: new Set(defaults),
+        importState = { canView, items, readFailed, total, topRows, groups, defaults, picked: new Set(defaults),
             groupPage: 0, memberPage: 0, openGroup: null };
     } catch (err) {
         if (request !== importState) return;
@@ -1310,17 +1318,25 @@ async function onClick(e) {
             try {
                 const { canView, groups } = await st.duplicates();
                 if (!canView) {
-                    toastr.warning('酒馆没开 allowKeysExposure，只能看到掩码，没法判断哪些是重复的。在 config.yaml 设为 true 并重启后再试', TITLE, { timeOut: 7000 });
+                    toastr.warning('酒馆隐藏了密钥原文，仅凭尾号无法判断是否重复，未删除任何记录。', TITLE, { timeOut: 7000 });
                     return;
                 }
+                // A model target may still need a specific copy. Keep its ID intact.
+                let protectedCount = 0;
+                for (const g of groups) {
+                    const before = g.drop.length;
+                    g.drop = g.drop.filter(s => !modelUsesSecret(ctx.extensionSettings, g.key, s.id));
+                    protectedCount += before - g.drop.length;
+                }
                 const n = groups.reduce((sum, g) => sum + g.drop.length, 0);
+                if (protectedCount) toastr.info(`已保留「仅保存模型」引用的 ${protectedCount} 条密钥`, TITLE);
                 if (!n) {
-                    toastr.success('没有重复的密钥', TITLE, { timeOut: 2000 });
+                    if (!protectedCount) toastr.success('没有重复的密钥', TITLE, { timeOut: 2000 });
                     return;
                 }
                 const ok = await confirmDialog(
                     `删除 ${n} 个重复的密钥？`,
-                    `共 ${groups.length} 组相同的密钥，每组保留一份（正在用的那份优先），其余 ${n} 份从酒馆的「管理密钥」里删除。不会影响能否连接。`,
+                    `每组保留一份（正在用的优先），并保留「仅保存模型」引用的密钥。其余 ${n} 份将从酒馆的「管理密钥」里删除。`,
                 );
                 if (!ok) return;
                 // ST's Connection Manager profiles point at one copy by id; repoint them before deleting.
@@ -1330,6 +1346,7 @@ async function onClick(e) {
                 dedupeJob.total = n;
                 showProgress();
                 for (const g of groups) {
+                    if (!g.drop.length) continue;
                     const ids = new Set(g.drop.map(s => s.id));
                     // A profile pointing at a removed copy follows the one that stays.
                     for (const p of store.profiles) {

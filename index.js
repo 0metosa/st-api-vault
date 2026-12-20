@@ -94,6 +94,8 @@ function createProfile(p = {}) {
     stRef: p.stRef && typeof p.stRef.key === "string" ? { key: p.stRef.key, id: p.stRef.id ?? null } : null,
     // last label seen on the ST secret, so a rename in ST can be told apart from a rename here
     stLabel: str(p.stLabel),
+    // The saved connection name can differ from a local title and a shared key's label.
+    connectionName: str(p.connectionName),
     stMissing: !!p.stMissing,
     // ST reverse proxy preset this profile mirrors; hash of url+password tells a rename in ST from a delete
     proxyRef: p.proxyRef && typeof p.proxyRef.name === "string" ? { name: p.proxyRef.name, hash: str(p.proxyRef.hash) } : null,
@@ -194,8 +196,8 @@ function hashKey(s) {
   for (const ch of String(s)) h = (h << 5) + h + ch.codePointAt(0) >>> 0;
   return h.toString(16);
 }
-function parseTags(text) {
-  return [...new Set(String(text || "").split(/[,，、\s]+/).map((t) => t.trim()).filter(Boolean))];
+function parseTags(text2) {
+  return [...new Set(String(text2 || "").split(/[,，、\s]+/).map((t) => t.trim()).filter(Boolean))];
 }
 function findProfileByKey(profiles, key) {
   const k = str(key);
@@ -215,11 +217,34 @@ function findDuplicate(profiles, { url, key }) {
   if (!str(url)) return null;
   return profiles.find((p) => !p.key && sameUrl(p.url, url)) || null;
 }
+var AUTO_DATE = /^(?:\d{4}[/.-]\d{1,2}[/.-]\d{1,2}|\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4}|\d{4}年\d{1,2}月\d{1,2}日)(?:[,，]?\s*(?:上午|下午|中午|早上|凌晨|晚上|am|pm)?\s*\d{1,2}:\d{2}(?::\d{2})?(?:\s*[ap]m)?)?$/i;
+function niceLabel(value, key = "") {
+  const label = str(value);
+  if (AUTO_DATE.test(label) || key && label.includes(key) || /\bsk-[\w-]{16,}/i.test(label)) return "";
+  return label;
+}
+function sourceNames(p) {
+  const seen = /* @__PURE__ */ new Set([str(p.name)]);
+  const names = [];
+  const add = (title, value) => {
+    if (!value || seen.has(value)) return;
+    seen.add(value);
+    names.push([title, value]);
+  };
+  add("保存名", str(p.connectionName));
+  if (p.stRef && !p.stMissing) add("密钥备注", niceLabel(p.stLabel ?? p.label, p.key));
+  if (p.proxyRef && !p.proxyMissing) add("代理预设", str(p.proxyRef.name));
+  return names;
+}
+function sourceNamesHtml(p) {
+  return sourceNames(p).map(([title, value]) => `<span class="avm-source-name">${title} · ${esc(value)}</span>`).join("");
+}
 function searchProfiles(profiles, query2) {
   const words = String(query2 || "").toLowerCase().split(/\s+/).filter(Boolean);
   if (!words.length) return [...profiles];
   return profiles.filter((p) => {
-    const hay = `${p.name} ${p.url} ${p.model} ${p.tags.join(" ")} ${p.note}`.toLowerCase();
+    const aliases2 = sourceNames(p).map(([, name]) => name).join(" ");
+    const hay = `${p.name} ${aliases2} ${p.url} ${p.model} ${p.tags.join(" ")} ${p.note}`.toLowerCase();
     return words.every((w) => hay.includes(w));
   });
 }
@@ -279,8 +304,8 @@ function hostQueues(profiles) {
 }
 var URL_IN_TEXT = /https?:\/\/[^\s"'<>　-鿿＀-￯]+/i;
 var KEY_PREFIX = /^(sk|ak|pk|rk|gsk|xai|cr|key)[-_]|^AIza/i;
-function parseCredentialText(text) {
-  const s = String(text || "");
+function parseCredentialText(text2) {
+  const s = String(text2 || "");
   const m = s.match(URL_IN_TEXT);
   const url = m ? m[0].replace(/[),.;]+$/, "") : "";
   const rest = m ? s.replace(m[0], " ") : s;
@@ -662,9 +687,9 @@ function kindFromTokens(tokens) {
   }
   return kind;
 }
-function kindFromChinese(text) {
-  if (KEY_ZH.test(text)) return KIND.KEY;
-  if (URL_ZH.test(text)) return KIND.URL;
+function kindFromChinese(text2) {
+  if (KEY_ZH.test(text2)) return KIND.KEY;
+  if (URL_ZH.test(text2)) return KIND.URL;
   return null;
 }
 function classifyDescriptor(d = {}) {
@@ -766,8 +791,8 @@ function isModelDescriptor(d = {}) {
   const primary = tokenize(`${d.id || ""} ${d.name || ""}`);
   if (primary.some((t) => MODEL_NEGATIVE.has(t))) return false;
   if (primary.includes("model")) return true;
-  const text = [d.placeholder, d.ariaLabel, d.label].filter(Boolean).join(" ");
-  return !primary.length && (tokenize(text).includes("model") || /模型/.test(text));
+  const text2 = [d.placeholder, d.ariaLabel, d.label].filter(Boolean).join(" ");
+  return !primary.length && (tokenize(text2).includes("model") || /模型/.test(text2));
 }
 function isModelElement(el) {
   if (!isFieldElement(el) || el.closest(".avm-root")) return false;
@@ -976,8 +1001,8 @@ async function post(path, body) {
     body: JSON.stringify(body ?? {})
   });
   if (!res.ok) throw new Error(`${path} -> ${res.status}`);
-  const text = await res.text();
-  return text ? JSON.parse(text) : null;
+  const text2 = await res.text();
+  return text2 ? JSON.parse(text2) : null;
 }
 var st = {
   init(context) {
@@ -1713,10 +1738,127 @@ function writeAt(root2, segs, prop, value) {
   return true;
 }
 
+// src/model-targets.js
+var PREFIX = "tt-model:";
+var text = (value) => typeof value === "string" ? value.trim() : "";
+var PROXY_APIS = /* @__PURE__ */ new Set(["openai", "claude", "makersuite", "vertexai", "deepseek", "moonshot", "zai", "xai"]);
+var aliases = /* @__PURE__ */ new Map([
+  ["google", "makersuite"],
+  ["gemini", "makersuite"],
+  ["vertex-ai", "vertexai"],
+  ["vertex ai", "vertexai"],
+  ["z.ai", "zai"],
+  ["glm", "zai"]
+]);
+function targetSource(target2) {
+  const api = text(target2.api).toLowerCase();
+  return aliases.get(api) || api;
+}
+function modelTargets(settings) {
+  const list = settings?.connectionManager?.modelTargets;
+  return Array.isArray(list) ? list : [];
+}
+var isModelProfile = (p) => p.importRefs?.some((ref) => ref.startsWith(PREFIX));
+function savedTarget(settings, p) {
+  if (!isModelProfile(p)) return null;
+  return modelTargets(settings).find((t) => t?.kind === "tauritavern.modelTarget" && p.importRefs.includes(PREFIX + t.id));
+}
+function modelUsesSecret(settings, key, id) {
+  return modelTargets(settings).some((t) => t?.secretRef?.key === key && t.secretRef.id === id);
+}
+function httpUrl(value) {
+  const url = text(value);
+  if (!/^https?:\/\/\S+$/i.test(url)) return "";
+  try {
+    const parsed = new URL(url);
+    return parsed.hostname && !parsed.username && !parsed.password ? url : "";
+  } catch {
+    return "";
+  }
+}
+function scanModelTargets(targets, secrets, proxies, canView, readFailed) {
+  const bySecret = new Map(secrets.map((s) => [JSON.stringify([s.key, s.id]), s]));
+  const byName2 = new Map(proxies.map((p) => [p.name, p]));
+  const rows = /* @__PURE__ */ new Map();
+  for (const t of targets) {
+    if (t?.kind !== "tauritavern.modelTarget" || !text(t.id) || !text(t.model)) continue;
+    const ref = PREFIX + text(t.id);
+    if (rows.has(ref)) continue;
+    const name = text(t.name) || text(t.model);
+    const api = targetSource(t);
+    const item = {
+      ref,
+      source: "仅保存模型",
+      name,
+      realName: name,
+      model: text(t.model),
+      provider: api,
+      url: "",
+      key: "",
+      keyHint: "",
+      stRef: null,
+      proxyRef: null,
+      extRefs: []
+    };
+    rows.set(ref, item);
+    if (!api || !["cc", "tc"].includes(t.mode) || t.schemaVersion != null && t.schemaVersion !== 1) {
+      item.blocked = "格式不支持";
+      continue;
+    }
+    const preset = t.mode === "cc" && PROXY_APIS.has(api) && text(t.proxy);
+    if (preset && preset !== "None") {
+      const pr = byName2.get(preset);
+      if (!pr || !httpUrl(pr.url)) {
+        item.blocked = "代理不可用";
+        continue;
+      }
+      item.url = pr.url;
+      item.key = pr.password || "";
+      item.proxyRef = { name: pr.name, hash: proxyHash(pr.url, pr.password) };
+      continue;
+    }
+    const savedUrl = httpUrl(t["api-url"]);
+    const key = text(t.secretRef?.key);
+    const id = text(t.secretRef?.id);
+    const secret = key && id && bySecret.get(JSON.stringify([key, id]));
+    const custom = api === "custom" || api.startsWith("custom_");
+    if (secret) item.secretSource = key + ":" + id;
+    item.url = savedUrl || (secret && key !== "api_key_custom" ? httpUrl(secret.url) : "");
+    if (!t.secretRef && savedUrl) {
+      item.urlOnly = true;
+    } else if (!secret) {
+      item.blocked = !t.secretRef ? "未关联密钥" : readFailed ? "密钥读取失败" : "未找到密钥";
+    } else if (custom !== (key === "api_key_custom")) {
+      item.blocked = "密钥来源不符";
+    } else if (custom && !savedUrl) {
+      item.blocked = "缺少有效地址";
+    } else {
+      item.stRef = { key, id };
+      item.label = secret.label;
+      const masked = secret.value.includes("*");
+      item.key = canView && !masked ? secret.value : "";
+      item.keyHint = masked ? secret.value : maskKey(secret.value);
+    }
+  }
+  return [...rows.values()];
+}
+function findModelProfile(profiles, item) {
+  return profiles.find((p) => {
+    const own = p.importRefs.includes(item.ref);
+    if (!own && isModelProfile(p)) return false;
+    const legacy = !own && p.nameAuto && item.stRef && !p.proxyRef && !p.stMissing;
+    if (p.model !== item.model && !(legacy && !p.model)) return false;
+    if (!own && !legacy && p.name !== item.name) return false;
+    if (urlIdentity(p.url) !== urlIdentity(item.url)) return false;
+    if (item.stRef) return p.stRef?.key === item.stRef.key && p.stRef.id === item.stRef.id;
+    if (item.proxyRef) return p.proxyRef?.name === item.proxyRef.name;
+    return !p.key && !p.stRef && !p.proxyRef && (p.importRefs.includes(item.ref) || p.name === item.name);
+  });
+}
+
 // src/sync.js
 var ST_SOURCE = "酒馆";
 var PROXY_SOURCE = "反向代理";
-var DATE_LABEL = /^\d{1,4}[/.\-年]\d{1,2}/;
 var ctx4 = null;
 var busyUntil = 0;
 var syncTimer = null;
@@ -1768,7 +1910,7 @@ async function discoverForCapture(sources) {
   if (sources.state !== null) secretsPrimed = true;
   if (sources.presets.list !== null) proxiesPrimed = true;
   if (!fresh.state && !fresh.presets.list.length && !fresh.extensions.length) return;
-  const { items } = await collectCandidates(fresh);
+  const { items } = await collectCandidates({ ...fresh, includeModels: false });
   offerCaptures(items.filter((it) => !it.existing && !it.removed && (it.key || it.keyHint || it.url)));
 }
 async function saveCaptured(groups) {
@@ -1784,12 +1926,12 @@ async function saveCaptured(groups) {
     ]);
     const extensions = saved.some((it) => it.extRefs.length) ? scanExtensionSettings(ctx4.extensionSettings) : [];
     const sources = selectSources({ state: state2, presets: { list }, extensions }, (ref) => selectedRefs.has(ref));
-    const { items } = await collectCandidates(sources);
+    const { items } = await collectCandidates({ ...sources, includeModels: false });
     if (!captureEnabled()) return 0;
     const removed = new Set(store.settings.removedRefs);
     const eligible = items.filter((it) => {
       const original = selectedRefs.get(it.ref);
-      return original && !it.removed && !it.sourceRefs.some((ref) => removed.has(ref)) && (!it.stRef || it.keyHint === original.keyHint && urlIdentity(it.url) === urlIdentity(original.url));
+      return original && !it.removed && !it.sourceRefs.some((ref) => removed.has(ref)) && (!it.stRef || it.key === original.key && it.keyHint === original.keyHint && urlIdentity(it.url) === urlIdentity(original.url));
     });
     if (eligible.length) added = importItems(eligible).added;
   }
@@ -1800,7 +1942,6 @@ async function saveCaptured(groups) {
   return added;
 }
 var refKey = (r) => `${r.key}:${r.id}`;
-var niceLabel = (l) => l && !DATE_LABEL.test(l) ? l : "";
 function requireLiveProfile(p, sourceRef) {
   if (store.get(p.id) === p) return;
   if (sourceRef && !store.settings.removedRefs.includes(sourceRef)) {
@@ -1810,6 +1951,10 @@ function requireLiveProfile(p, sourceRef) {
   throw new Error("此配置已移除，已停止同步");
 }
 function isActiveInST(p) {
+  if (isModelProfile(p)) {
+    if (p.model && st.currentModel() !== p.model) return false;
+    if (p.stRef?.key === "api_key_custom" && !sameUrl(p.url, ctx4.chatCompletionSettings?.custom_url)) return false;
+  }
   if (p.proxyRef && !p.proxyMissing && activeProxy && p.proxyRef.name === activeProxy && st.proxyInUse()) return true;
   return !!p.stRef && !p.stMissing && activeRefs.has(refKey(p.stRef)) && st.usesSecretSlot(p.stRef.key);
 }
@@ -1853,6 +1998,7 @@ function importIndex() {
     if (outOfOrder) bucket.sort((a, b) => position.get(a) - position.get(b));
   };
   const index = (p, keyChanged = true, refChanged = true) => {
+    if (isModelProfile(p)) return;
     if (!position.has(p)) position.set(p, position.size);
     if (keyChanged && p.key) add(byKey, p.key, p);
     if (refChanged && p.stRef) add(byRef, refKey(p.stRef), p);
@@ -1860,8 +2006,9 @@ function importIndex() {
   for (const p of store.profiles) index(p);
   return {
     index,
-    linked: (ref) => byRef.get(ref)?.find((p) => p.stRef && refKey(p.stRef) === ref),
-    pair: (key, url) => findProfileByPair(byKey.get(key?.trim()) || [], key, url)
+    proxy: (r) => store.profiles.find((p) => !isModelProfile(p) && p.proxyRef?.name === r.name) || store.profiles.find((p) => !isModelProfile(p) && p.proxyRef?.hash === r.hash),
+    linked: (ref) => byRef.get(ref)?.find((p) => !isModelProfile(p) && p.stRef && refKey(p.stRef) === ref),
+    pair: (key, url) => findProfileByPair(byKey.get(key?.trim())?.filter((p) => !isModelProfile(p)) || [], key, url)
   };
 }
 function mergeExtRefs(current2, incoming) {
@@ -1901,12 +2048,39 @@ function connectionProfileNames() {
   }
   return map;
 }
-async function collectCandidates({ state: state2, extensions, presets } = {}) {
+async function collectCandidates({ state: state2, extensions, presets, includeModels = true } = {}) {
   const canView = state2 !== null && await st.canView();
-  const items = [];
   const cm = connectionProfileNames();
+  const targets = includeModels ? modelTargets(ctx4.extensionSettings) : [];
+  let secrets = [], readFailed = false;
+  try {
+    if (state2 !== null) secrets = await st.candidates(state2);
+  } catch (err) {
+    if (!targets.length) throw err;
+    readFailed = true;
+  }
+  let proxyList = presets?.list || [], selected2 = presets?.selected;
+  if (!presets) {
+    try {
+      proxyList = await proxy.list();
+      selected2 = await proxy.selectedName();
+    } catch (err) {
+      console.warn("[API Vault] proxy preset scan failed", err);
+    }
+  }
+  const items = targets.length ? scanModelTargets(targets, secrets, proxyList, canView, readFailed) : [];
+  const coveredSecrets = /* @__PURE__ */ new Set(), coveredProxies = /* @__PURE__ */ new Set();
+  for (const it of items) {
+    if (it.secretSource) coveredSecrets.add(it.secretSource);
+    if (it.blocked) continue;
+    it.existing = findModelProfile(store.profiles, it);
+    it.upgrade = it.existing?.nameAuto && !isModelProfile(it.existing);
+    it.changed = !it.existing && store.profiles.some((p) => p.importRefs.includes(it.ref));
+    if (it.proxyRef) coveredProxies.add(it.proxyRef.name);
+  }
   const groups = /* @__PURE__ */ new Map();
-  for (const c of state2 === null ? [] : await st.candidates(state2)) {
+  for (const c of secrets) {
+    if (coveredSecrets.has(refKey(c)) && (!cm.has(c.id) || c.key === "api_key_custom" && !cm.get(c.id).url)) continue;
     const raw = canView && !c.value.includes("*") ? c.value : "";
     const url = urlIdentity(cm.get(c.id)?.url || c.url);
     const id = JSON.stringify([c.key, url, raw ? "exact" : "mask", raw || c.value]);
@@ -1918,17 +2092,19 @@ async function collectCandidates({ state: state2, extensions, presets } = {}) {
   const addSecret = (c, list, choiceGroup = null) => {
     const raw = canView && !c.value.includes("*") ? c.value : "";
     const named = cm.get(c.id);
-    const realName = niceLabel(c.label) || named?.name || "";
+    const label = niceLabel(c.label, c.value);
+    const realName = label !== c.name && label || named?.name || label;
     const item = {
       ref: `${c.key}:${c.id}`,
       source: ST_SOURCE,
       provider: c.name,
       name: realName || c.name,
+      connectionName: named?.name || "",
       realName,
       label: c.label,
       url: named?.url || c.url || "",
       key: raw,
-      keyHint: c.value,
+      keyHint: c.value.includes("*") ? c.value : maskKey(c.value),
       stRef: { key: c.key, id: c.id },
       proxyRef: null,
       extRefs: [],
@@ -1950,8 +2126,8 @@ async function collectCandidates({ state: state2, extensions, presets } = {}) {
     }
   }
   try {
-    const selected2 = presets ? presets.selected : await proxy.selectedName();
-    for (const pr of presets ? presets.list || [] : await proxy.list()) {
+    for (const pr of proxyList) {
+      if (coveredProxies.has(pr.name)) continue;
       const hash = proxyHash(pr.url, pr.password);
       items.push({
         ref: `proxy:${hash}`,
@@ -1966,7 +2142,7 @@ async function collectCandidates({ state: state2, extensions, presets } = {}) {
         proxyRef: { name: pr.name, hash },
         extRefs: [],
         active: pr.name === selected2,
-        existing: store.profiles.find((p) => p.proxyRef?.name === pr.name) || store.profiles.find((p) => p.proxyRef?.hash === hash) || lookup.pair(pr.password, pr.url)
+        existing: lookup.proxy({ name: pr.name, hash }) || lookup.pair(pr.password, pr.url)
       });
     }
   } catch (err) {
@@ -1998,7 +2174,7 @@ async function collectCandidates({ state: state2, extensions, presets } = {}) {
     it.sourceRefs ?? (it.sourceRefs = [it.ref]);
     it.removed = !it.existing && it.sourceRefs.some((r) => removed.has(r) || seen.has(r));
   }
-  return { canView, items };
+  return { canView, items, readFailed };
 }
 function importItems(items) {
   return store.batch(() => applyImport(items));
@@ -2010,12 +2186,38 @@ function applyImport(items) {
   let added = 0;
   let linked = 0;
   for (const it of items) {
+    if (it.blocked) continue;
     const sourceRefs = it.sourceRefs || [it.ref];
     for (const r of sourceRefs) {
       seen.add(r);
       removed.delete(r);
     }
-    const p = it.stRef && lookup.linked(refKey(it.stRef)) || it.proxyRef && store.profiles.find((p2) => p2.proxyRef?.name === it.proxyRef.name || p2.proxyRef?.hash === it.proxyRef.hash) || lookup.pair(it.key, it.url);
+    if (it.model) {
+      if (it.secretSource) seen.add(it.secretSource);
+      if (it.proxyRef) seen.add("proxy:" + it.proxyRef.hash);
+      const existing = findModelProfile(store.profiles, it);
+      if (existing) {
+        const patch = { id: existing.id };
+        if (existing.nameAuto && !isModelProfile(existing)) {
+          Object.assign(patch, {
+            name: it.name,
+            nameAuto: false,
+            model: it.model,
+            syncTarget: existing.syncTarget || it.stRef?.key || "",
+            importRefs: [...existing.importRefs, it.ref]
+          });
+        }
+        if (existing.connectionName !== it.name) patch.connectionName = it.name;
+        if (it.stRef && existing.stLabel !== it.label) patch.stLabel = it.label || "";
+        if (it.stRef && existing.stMissing) patch.stMissing = false;
+        if (Object.keys(patch).length > 1) {
+          store.upsert(patch);
+          linked++;
+        }
+        continue;
+      }
+    }
+    const p = !it.model && (it.stRef && lookup.linked(refKey(it.stRef)) || it.proxyRef && lookup.proxy(it.proxyRef) || lookup.pair(it.key, it.url));
     if (p) {
       const patch = { id: p.id };
       const knownRefs = new Set(p.importRefs);
@@ -2025,6 +2227,10 @@ function applyImport(items) {
         patch.stLabel = it.label || "";
         patch.stMissing = false;
         if (p.key) patch.syncedHash = hashKey(p.key);
+      }
+      if (it.stRef && (patch.stRef || refKey(it.stRef) === refKey(p.stRef))) {
+        if (it.connectionName !== p.connectionName) patch.connectionName = it.connectionName;
+        if (p.stLabel !== it.label) patch.stLabel = it.label || "";
       }
       if (it.proxyRef && (!p.proxyRef || p.proxyMissing)) {
         patch.proxyRef = it.proxyRef;
@@ -2049,6 +2255,8 @@ function applyImport(items) {
     }
     const created = store.upsert({
       name: it.name,
+      connectionName: it.model ? it.name : it.connectionName,
+      model: it.model,
       nameAuto: !it.realName,
       url: it.url,
       key: it.key,
@@ -2058,11 +2266,11 @@ function applyImport(items) {
       stLabel: it.label || "",
       proxyRef: it.proxyRef,
       // Empty = "用于酒馆" goes through a proxy preset. Masked-only secrets fall back to their slot in syncToST.
-      syncTarget: "",
+      syncTarget: it.model && it.stRef ? it.stRef.key : "",
       syncedHash: it.key && it.stRef ? hashKey(it.key) : "",
       extRefs: it.extRefs || [],
       // Only "酒馆" / "反向代理" make useful tags; a plugin's settings id ("st-chatu8") does not.
-      tags: [ST_SOURCE, PROXY_SOURCE].includes(it.source) ? [it.source] : []
+      tags: it.model ? [ST_SOURCE] : [ST_SOURCE, PROXY_SOURCE].includes(it.source) ? [it.source] : []
     });
     claimExtRefs(created, it.extRefs);
     lookup.index(created);
@@ -2078,7 +2286,7 @@ async function autoImport({ silent = false, sources } = {}) {
     scheduleSync({ secrets: sources?.state !== null, discover: true });
     return;
   }
-  const { items } = await collectCandidates(sources);
+  const { items } = await collectCandidates({ ...sources, includeModels: false });
   if (!store.options.autoImport) return;
   const seen = new Set(store.settings.seenRefs);
   const removed = new Set(store.settings.removedRefs);
@@ -2142,7 +2350,7 @@ async function reconcileProxies(snapshot) {
     if (!pr) {
       pr = presets.find((x) => proxyHash(x.url, x.password) === p.proxyRef.hash && !taken(x.name));
       if (pr) {
-        if (p.nameAuto || p.name === p.proxyRef.name) {
+        if (!isModelProfile(p) && (p.nameAuto || p.name === p.proxyRef.name)) {
           p.name = pr.name;
           p.nameAuto = false;
         }
@@ -2224,15 +2432,16 @@ async function reconcile({ state: snapshot, presets, extensions } = {}) {
         changed = true;
       }
       if ((s.label || "") !== p.stLabel) {
-        if (niceLabel(s.label) && (p.stLabel || p.nameAuto)) {
+        if (!isModelProfile(p) && niceLabel(s.label, s.value) && (p.name === p.stLabel || p.nameAuto)) {
           p.name = s.label;
           p.nameAuto = false;
         }
         p.stLabel = s.label || "";
         changed = true;
       }
-      if (s.value && s.value !== p.keyHint) {
-        p.keyHint = s.value;
+      const hint = s.value?.includes("*") ? s.value : maskKey(s.value);
+      if (hint && hint !== p.keyHint) {
+        p.keyHint = hint;
         changed = true;
       }
     }
@@ -2326,8 +2535,9 @@ async function pushToProxy(p) {
     throw new Error("酒馆里的代理地址或密钥已经变化，请刷新酒馆页面并确认最新配置后再应用");
   }
   const hash = proxyHash(p.url, p.key);
-  if (hash === p.proxyRef.hash && p.name === p.proxyRef.name) return false;
-  const r = await proxy.update(p.proxyRef.name, { name: p.name, url: p.url, password: p.key });
+  const name = isModelProfile(p) ? p.proxyRef.name : p.name;
+  if (hash === p.proxyRef.hash && name === p.proxyRef.name) return false;
+  const r = await proxy.update(p.proxyRef.name, { name, url: p.url, password: p.key });
   if (!r) throw new Error("无法更新关联的代理预设，配置尚未应用");
   p.proxyRef = { name: r.name, hash: proxyHash(r.url, r.password) };
   return true;
@@ -2350,7 +2560,7 @@ async function pushKeyToST(p) {
   requireLiveProfile(p, slot + ":" + newId);
   store.settings.seenRefs.push(`${slot}:${newId}`);
   const prevActive = !wasActive && [...activeRefs].find((r) => r.startsWith(`${slot}:`));
-  await st.remove(slot, oldId);
+  if (!modelUsesSecret(ctx4.extensionSettings, slot, oldId)) await st.remove(slot, oldId);
   if (prevActive) await st.rotate(slot, prevActive.slice(slot.length + 1));
   p.stRef = { key: slot, id: newId };
   p.stLabel = p.name;
@@ -2372,7 +2582,7 @@ async function pushProfile(profile, { isNew = false } = {}) {
     if (keyChanged) {
       await pushKeyToST(p);
       done.push(`酒馆「${st.providerName(p.stRef.key)}」的密钥`);
-    } else if (p.name !== p.stLabel) {
+    } else if (!isModelProfile(p) && p.name !== p.stLabel) {
       await st.rename(p.stRef.key, p.stRef.id, p.name);
       p.stLabel = p.name;
       done.push("酒馆里的名称");
@@ -2393,8 +2603,13 @@ async function pushProfile(profile, { isNew = false } = {}) {
 async function syncToST(profile, target2, { remember = true } = {}) {
   const p = store.get(profile.id) || profile;
   requireLiveProfile(p);
+  const saved = savedTarget(ctx4.extensionSettings, p);
+  if (!target2 && saved?.mode === "tc") throw new Error("请在酒馆的「API 连接配置」里切换文本补全模型");
+  if (!target2 && saved && p.proxyRef && targetSource(saved) !== ctx4.chatCompletionSettings?.chat_completion_source) {
+    throw new Error("当前聊天补全来源与保存的模型不同，请先在酒馆的「API 连接配置」里切换来源");
+  }
   const maskedOnly = !p.key && p.stRef && !p.stMissing ? p.stRef.key : "";
-  const followCustom = !target2 && !p.syncTarget && p.key && p.url ? st.keepsOwnUrl() : "";
+  const followCustom = !target2 && !p.syncTarget && p.key && p.url && !isModelProfile(p) ? st.keepsOwnUrl() : "";
   const slotTarget = target2 || (p.syncTarget && p.syncTarget !== "none" ? p.syncTarget : "") || maskedOnly || followCustom;
   if (!slotTarget) {
     if (!p.url) throw new Error("这个配置没有填地址，没法设成反向代理");
@@ -2414,8 +2629,8 @@ async function syncToST(profile, target2, { remember = true } = {}) {
   }
   const slot = slotTarget;
   busyUntil = Date.now() + 3e3;
-  const key = await resolveKey(p);
   const linked = p.stRef?.key === slot && !p.stMissing;
+  const key = linked && isModelProfile(p) ? p.key : await resolveKey(p);
   const syncTarget = remember && !followCustom ? slot : p.syncTarget;
   const unchanged = linked && (!key || p.syncedHash === hashKey(key));
   const same = !unchanged && key ? await st.findSame(slot, key) : null;
@@ -2432,7 +2647,7 @@ async function syncToST(profile, target2, { remember = true } = {}) {
     const id = await st.write(slot, key, p.name);
     if (!id) throw new Error("酒馆没有接受这个密钥");
     requireLiveProfile(p, slot + ":" + id);
-    if (linked) await st.remove(slot, p.stRef.id).catch(() => {
+    if (linked && !modelUsesSecret(ctx4.extensionSettings, slot, p.stRef.id)) await st.remove(slot, p.stRef.id).catch(() => {
     });
     requireLiveProfile(p, slot + ":" + id);
     store.upsert({ id: p.id, syncTarget, stLabel: p.name, stMissing: false });
@@ -3305,7 +3520,7 @@ function ensurePop() {
             </div>
             <label class="avm-search">
                 <i class="fa-solid fa-magnifying-glass"></i>
-                <input type="text" placeholder="搜索名称、地址、标签" autocomplete="off" spellcheck="false" aria-label="搜索配置">
+                <input type="text" placeholder="搜索名称、备注等" autocomplete="off" spellcheck="false" aria-label="搜索名称、备注、地址、模型或标签">
             </label>
             <div class="avm-pop-tags"></div>
         </div>
@@ -3393,7 +3608,7 @@ function renderPopList() {
     const sub = `${hostOf(p.url) || "无地址"} · ${maskKey(p.key) || p.keyHint || "无密钥"}`;
     return `<div class="avm-row${disabled ? " is-disabled" : ""}${i === popIndex && !disabled ? " is-active" : ""}" data-id="${esc(p.id)}" role="option" aria-selected="${i === popIndex && !disabled}">
             <span class="avm-avatar" style="--c:${colorFor(p.name)}">${esc(initials(p.name))}</span>
-            <span class="avm-row-text"><span class="avm-row-name">${esc(p.name)}</span><span class="avm-row-sub">${esc(sub)}</span></span>
+            <span class="avm-row-text"><span class="avm-row-name">${esc(p.name)}</span>${sourceNamesHtml(p)}<span class="avm-row-sub">${esc(sub)}</span></span>
             ${p.id === boundId ? '<span class="avm-badge is-accent">已绑定</span>' : ""}
         </div>`;
   };
@@ -3719,10 +3934,10 @@ async function makeBackup(profiles, secrets) {
   }
   return { backup: { format: FORMAT, version: 1, profiles: entries }, skipped };
 }
-function readBackup(text) {
+function readBackup(text2) {
   let data;
   try {
-    data = JSON.parse(text.replace(/^\uFEFF/, ""));
+    data = JSON.parse(text2.replace(/^\uFEFF/, ""));
   } catch {
     throw new Error("文件内容损坏或不是 JSON。");
   }
@@ -4016,8 +4231,8 @@ async function confirm(html, ok, cancel) {
     }
   } catch {
   }
-  const text = html.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
-  return cancel ? window.confirm(text) : (window.alert(text), true);
+  const text2 = html.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+  return cancel ? window.confirm(text2) : (window.alert(text2), true);
 }
 function noticeHtml(n, head) {
   return `<div class="avm-root avm-notice">
@@ -4114,13 +4329,13 @@ var armTimer = 0;
 var selecting = false;
 var selected = /* @__PURE__ */ new Set();
 var dedupeJob = null;
-async function copy(text, what) {
-  if (!text) return;
+async function copy(text2, what) {
+  if (!text2) return;
   try {
-    await navigator.clipboard.writeText(text);
+    await navigator.clipboard.writeText(text2);
   } catch {
     const focused = document.activeElement;
-    const ta = Object.assign(document.createElement("textarea"), { value: text });
+    const ta = Object.assign(document.createElement("textarea"), { value: text2 });
     ta.style.cssText = "position:fixed;opacity:0";
     (root.closest("dialog[open]") || document.body).append(ta);
     let copied = false;
@@ -4137,14 +4352,14 @@ async function copy(text, what) {
   }
   toastr.success(`${what}已复制`, TITLE3, { timeOut: 1200 });
 }
-async function confirmDialog(title, text) {
+async function confirmDialog(title, text2) {
   try {
-    if (ctx8.Popup?.show?.confirm) return !!await ctx8.Popup.show.confirm(title, text);
+    if (ctx8.Popup?.show?.confirm) return !!await ctx8.Popup.show.confirm(title, text2);
   } catch {
   }
   return window.confirm(`${title}
 
-${text}`);
+${text2}`);
 }
 function relTime(ts) {
   if (!ts) return "从未使用";
@@ -4232,6 +4447,7 @@ function card(p, bindings) {
             <span class="avm-avatar" style="--c:${colorFor(p.name)}">${esc(initials(p.name))}</span>
             <div class="avm-card-title">
                 <div class="avm-card-name">${esc(p.name)}</div>
+                ${sourceNamesHtml(p)}
                 <div class="avm-card-host">${esc(hostOf(p.url) || "未填地址")}${p.model ? ` · ${esc(p.model)}` : ""}</div>
                 ${reviewCopies ? `<small>记录 ID · ${esc(p.stRef?.id || p.id)}</small>` : ""}
             </div>
@@ -4300,7 +4516,7 @@ function listView() {
         <div class="avm-toolbar">
             <label class="avm-search">
                 <i class="fa-solid fa-magnifying-glass"></i>
-                <input type="text" data-role="query" value="${esc(query)}" placeholder="搜索名称、地址、模型、标签" autocomplete="off" spellcheck="false" aria-label="搜索配置">
+                <input type="text" data-role="query" value="${esc(query)}" placeholder="搜索名称、备注等" autocomplete="off" spellcheck="false" aria-label="搜索名称、备注、地址、模型或标签">
             </label>
             <button type="button" class="avm-btn" data-act="import" title="扫描酒馆和其他插件里已保存的 API，自己选要导入哪些"><i class="fa-solid fa-magnifying-glass-plus"></i><span class="avm-hide-sm">扫描</span></button>
             <button type="button" class="avm-btn is-primary" data-act="new" title="新建配置"><i class="fa-solid fa-plus"></i><span class="avm-hide-sm">新建</span></button>
@@ -4428,22 +4644,24 @@ function importView() {
       return `<button type="button" class="avm-btn" data-act="open-group" data-group="${it.choiceGroup}">
                 ${esc(it.provider)} · ${esc(tail)} · 疑似重复 ${members.length} 条 · 展开</button>`;
     }
-    const status = it.existing ? "已有：" + it.existing.name : it.removed ? "已移除" : "新";
-    const label = group ? [it.label, it.stRef.id].filter(Boolean).join(" · ") : "";
-    return `<label class="avm-import-row">
-            <input type="checkbox" data-pick="${i}" ${s.picked.has(i) ? "checked" : ""}>
+    const status = it.blocked || (it.upgrade ? "可补全" : it.changed ? "可另存" : it.existing ? it.model ? "已有" : "已有：" + it.existing.name : it.removed ? "已移除" : it.urlOnly ? "仅地址" : "新");
+    const label = group ? "记录 ID · " + it.stRef.id : "";
+    const detail = it.model ? [it.source, hostOf(it.url) || it.provider, it.urlOnly || it.blocked ? "" : tail].filter(Boolean).join(" · ") : "";
+    return `<label class="avm-import-row${it.model ? " avm-model-import" : ""}">
+            <input type="checkbox" data-pick="${i}" ${it.blocked ? "disabled" : ""} ${s.picked.has(i) ? "checked" : ""}>
             <span class="avm-avatar" style="--c:${colorFor(it.name)}">${esc(initials(it.name))}</span>
             <span class="avm-row-text">
                 <span class="avm-row-name">${esc(it.name)}${it.active ? " · 酒馆在用" : ""}</span>
-                <span class="avm-row-sub">${esc(it.source)} · ${esc(tail)}${it.copies > 1 ? " · 相同密钥 " + it.copies + " 份" : ""}</span>
+                ${sourceNamesHtml(it)}
+                ${it.model ? `<span class="avm-row-sub">${esc(it.model)}</span><span class="avm-row-sub">${esc(detail)}</span>` : `<span class="avm-row-sub">${esc(it.source)} · ${esc(tail)}${it.copies > 1 ? " · 相同密钥 " + it.copies + " 份" : ""}</span>`}
                 ${label ? `<small>${esc(label)}</small>` : ""}
-            </span><span class="avm-badge">${esc(status)}</span></label>`;
+            </span><span class="avm-badge${it.blocked ? " is-warn" : ""}">${esc(status)}</span></label>`;
   };
   return `${head}
-        ${s.canView ? "" : `<div class="avm-note"><i class="fa-solid fa-circle-info"></i><div>
-            酒馆没开 <code>allowKeysExposure</code>，酒馆里的密钥只能读到掩码。导入后可以一键切换酒馆正在用的密钥，
-            但填进其他插件需要原文：在 <code>config.yaml</code> 设为 <code>true</code> 并重启，或在配置里手动补上密钥。
-        </div></div>`}
+        ${s.readFailed ? '<p class="avm-hint">本次没能读取酒馆密钥，请重新扫描。</p>' : s.canView || !s.items.some((it) => it.stRef) ? "" : '<p class="avm-hint">密钥已隐藏，导入后仍可在酒馆里切换。要填入其他插件，请在管理器里补上密钥。</p>'}
+        ${!s.readFailed && s.items.some((it) => it.blocked) ? '<p class="avm-hint">无法勾选的模型请先在酒馆的「API 连接配置」里检查并重新保存，再扫描。</p>' : ""}
+        ${s.items.some((it) => it.upgrade) ? '<p class="avm-hint">勾选「可补全」后导入，可以给原来自动命名的配置补上保存名和模型。</p>' : ""}
+        ${s.items.some((it) => it.changed) ? '<p class="avm-hint">「可另存」表示模型或连接已变。勾选导入会新增一条，保留原配置。</p>' : ""}
         <p class="avm-hint">扫描到 ${s.total} 条 · 折叠后 ${s.topRows.length} 组 · 已选 ${s.picked.size} 项</p>
         ${group ? '<button class="avm-link-btn" data-act="close-group">返回全部分组</button><p class="avm-hint">尾号相同，请按标签或记录 ID 逐项选择。</p>' : ""}
         <div class="avm-import-list">${indices.map(row).join("")}</div>
@@ -4500,7 +4718,7 @@ function settingsView() {
             ${row("autoSync", "改动自动同步回去", "在管理器里改了密钥、地址或名称，保存时同步更新酒馆里对应的密钥和用到它的扩展设置")}
             ${row("autoConnect", "启动后自动连接 API", "重新进入酒馆后，如果没有连上，自动按一次上次成功连接时的「连接」按钮（只在接口和来源没变时，最多试 3 次）")}
             <div class="avm-switch-row">
-                <span><b>清理酒馆里重复的密钥</b><small>酒馆「管理密钥」列表里同一个密钥存了好几份时，每组只留一份（正在用的那份优先），其余删除。需要 config.yaml 开启 allowKeysExposure 才能比对</small></span>
+                <span><b>清理酒馆里重复的密钥</b><small>每组保留一份，优先保留正在用的密钥。「仅保存模型」引用的记录也会保留。只有酒馆允许读取密钥原文时才能比对。</small></span>
                 <button type="button" class="avm-btn" data-act="dedupe-st" ${dedupeJob ? "disabled" : ""}>${dedupeJob ? `<i class="fa-solid fa-spinner fa-spin"></i>${dedupeJob.done} / ${dedupeJob.total}` : '<i class="fa-solid fa-broom"></i>检查'}</button>
             </div>
             ${row("tagBar", "标签筛选栏", "在列表和填写弹窗的搜索框下面显示一排标签，点一下只看带这个标签的配置。标签在编辑配置的「标签」框里填，多个用逗号隔开")}
@@ -4633,7 +4851,7 @@ async function startImport() {
   importState = request;
   go("import");
   try {
-    const { canView, items } = await collectCandidates();
+    const { canView, items, readFailed } = await collectCandidates();
     if (request !== importState) return;
     const groups = /* @__PURE__ */ new Map();
     const topRows = [];
@@ -4643,7 +4861,7 @@ async function startImport() {
       total += it.copies || 1;
       if (it.choiceGroup == null) {
         topRows.push(i);
-        if (!it.existing && !it.removed) defaults.push(i);
+        if (!it.blocked && !it.urlOnly && !it.changed && !it.existing && !it.removed) defaults.push(i);
         return;
       }
       if (!groups.has(it.choiceGroup)) {
@@ -4655,6 +4873,7 @@ async function startImport() {
     importState = {
       canView,
       items,
+      readFailed,
       total,
       topRows,
       groups,
@@ -4948,8 +5167,8 @@ async function runEditorProbe(form) {
     if (!isCurrent()) return;
     if (r.stale) return invalidateEditorTest();
     const health = { ok: true, ms: r.ms, at: Date.now(), count: r.models.length, base: r.base };
-    const text = `有效 · ${r.ms}ms · ${r.models.length} 个模型${r.via ? `（${r.via}）` : ""}${r.base && r.base !== normalizeUrl(draft.url) ? ` · 实际地址 ${r.base}` : ""}`;
-    probeState = { busy: false, ok: true, text, models: r.models, health, signature, key: editorDraft(form).key };
+    const text2 = `有效 · ${r.ms}ms · ${r.models.length} 个模型${r.via ? `（${r.via}）` : ""}${r.base && r.base !== normalizeUrl(draft.url) ? ` · 实际地址 ${r.base}` : ""}`;
+    probeState = { busy: false, ok: true, text: text2, models: r.models, health, signature, key: editorDraft(form).key };
   } catch (err) {
     if (!isCurrent()) return;
     if (err.stale) return invalidateEditorTest();
@@ -5009,8 +5228,8 @@ async function runTestAll() {
     testingAll = false;
     updateTestAllBtn();
   }
-  const text = `测试完成：${ok} 个正常${bad ? `，${bad} 个失败` : ""}`;
-  toastr[bad ? "warning" : "success"](text, TITLE3, { timeOut: 2600 });
+  const text2 = `测试完成：${ok} 个正常${bad ? `，${bad} 个失败` : ""}`;
+  toastr[bad ? "warning" : "success"](text2, TITLE3, { timeOut: 2600 });
 }
 async function onClick(e) {
   const favBtn = e.target.closest(".avm-model-list [data-fav]");
@@ -5248,17 +5467,24 @@ async function onClick(e) {
       try {
         const { canView, groups } = await st.duplicates();
         if (!canView) {
-          toastr.warning("酒馆没开 allowKeysExposure，只能看到掩码，没法判断哪些是重复的。在 config.yaml 设为 true 并重启后再试", TITLE3, { timeOut: 7e3 });
+          toastr.warning("酒馆隐藏了密钥原文，仅凭尾号无法判断是否重复，未删除任何记录。", TITLE3, { timeOut: 7e3 });
           return;
         }
+        let protectedCount = 0;
+        for (const g of groups) {
+          const before = g.drop.length;
+          g.drop = g.drop.filter((s) => !modelUsesSecret(ctx8.extensionSettings, g.key, s.id));
+          protectedCount += before - g.drop.length;
+        }
         const n = groups.reduce((sum, g) => sum + g.drop.length, 0);
+        if (protectedCount) toastr.info(`已保留「仅保存模型」引用的 ${protectedCount} 条密钥`, TITLE3);
         if (!n) {
-          toastr.success("没有重复的密钥", TITLE3, { timeOut: 2e3 });
+          if (!protectedCount) toastr.success("没有重复的密钥", TITLE3, { timeOut: 2e3 });
           return;
         }
         const ok = await confirmDialog(
           `删除 ${n} 个重复的密钥？`,
-          `共 ${groups.length} 组相同的密钥，每组保留一份（正在用的那份优先），其余 ${n} 份从酒馆的「管理密钥」里删除。不会影响能否连接。`
+          `每组保留一份（正在用的优先），并保留「仅保存模型」引用的密钥。其余 ${n} 份将从酒馆的「管理密钥」里删除。`
         );
         if (!ok) return;
         const cmProfiles = ctx8.extensionSettings?.connectionManager?.profiles || [];
@@ -5267,6 +5493,7 @@ async function onClick(e) {
         dedupeJob.total = n;
         showProgress();
         for (const g of groups) {
+          if (!g.drop.length) continue;
           const ids = new Set(g.drop.map((s) => s.id));
           for (const p2 of store.profiles) {
             if (p2.stRef?.key === g.key && ids.has(p2.stRef.id)) p2.stRef = { key: g.key, id: g.keep.id };
