@@ -2208,3 +2208,87 @@ dialog.avm-root.avm-panel-layer[open] {
 .avm-root.avm-backdrop.is-hosted { z-index: 2147483600; pointer-events: auto; }
 .avm-root.avm-pill.is-hosted { z-index: 2147483601; pointer-events: auto; }
 .avm-root.avm-pop.is-hosted { z-index: 2147483602; pointer-events: auto; }
+
+/* The connection route belongs to the profile. One radio group selects its active key. */
+.avm-route, .avm-keys, .avm-key-list, .avm-key-row { display: grid; gap: 9px; min-width: 0; grid-template-columns: minmax(0, 1fr); }
+.avm-route { grid-template-columns: repeat(2, minmax(0,1fr)); }
+.avm-route > :first-child { grid-column: 1 / -1; }
+.avm-root .avm-route select:disabled { opacity: .9; }
+.avm-key-head, .avm-pick-key, .avm-key-switch { display: flex; align-items: center; gap: 8px; min-width: 0; margin: 0; }
+.avm-key-head { justify-content: space-between; font-size: 14px; }
+.avm-key-row { display: flex; align-items: center; gap: 4px; padding: 6px 5px; border-radius: 12px; border: 1px solid var(--avm-line); }
+.avm-key-row:has(:checked) { background: var(--avm-accent-soft); border-color: var(--avm-accent); }
+.avm-root .avm-keys input:not([type=radio]), .avm-root .avm-key-switch select {
+    width: 0; flex: 1; min-width: 0; min-height: 38px; margin: 0; box-sizing: border-box;
+    padding: 8px 10px; background-color: var(--avm-input-bg); color: var(--avm-fg);
+    border: 1px solid var(--avm-line); border-radius: 9px; font: inherit; font-size: 16px;
+}
+.avm-root .avm-key-switch { font-size: 13px; color: var(--avm-muted); }
+.avm-root .avm-key-switch select { font-size: 14px; padding-right: 26px; text-overflow: ellipsis; }
+.avm-root .avm-pick-key { font-size: 13px; cursor: pointer; min-height: 38px; }
+.avm-root .avm-pick-key input { width: 17px; height: 17px; margin: 0; accent-color: var(--avm-accent); }
+.avm-root .avm-pick-key { flex: 0 0 30px; justify-content: center; }
+.avm-root .avm-key-row .avm-icon-btn { width: 34px; min-width: 34px; flex: 0 0 34px; height: 40px; padding: 0; }
+.avm-root .avm-key-row [data-act=remove-key] { color: var(--avm-muted); }
+.avm-root .avm-key-row [data-act=remove-key]:hover { color: #c03649; }
+.avm-key-value { min-width: 0; flex: 1; position: relative; display: flex; align-items: center; }
+.avm-root .avm-keys .avm-key-row input:not([type=radio]) { padding: 6px 7px; height: 38px; }
+.avm-root .avm-keys .avm-key-row input[name=keyNote] { flex: 1.05; text-overflow: ellipsis; }
+.avm-key-tail { display: none; position: absolute; left: 0; right: 0; white-space: nowrap; text-align: center; font: 14px ui-monospace, monospace; overflow: hidden; text-overflow: ellipsis; pointer-events: none; }
+.avm-root .avm-keys .avm-key-value input[type=password]:not(:focus):not(:placeholder-shown) { color: transparent; -webkit-text-fill-color: transparent; text-shadow: none; }
+.avm-key-value input[type=password]:not(:focus):not(:placeholder-shown) + .avm-key-tail { display: block; color: var(--avm-fg); }
+.avm-key-row:has([name=key][type=text]) [name=keyNote] { display: none; }
+.avm-key-row:has([name=key][type=text]) [data-act=toggle-key] { color: var(--avm-accent); }
+@media(max-width: 365px) {
+    .avm-root .avm-key-row .avm-icon-btn { min-width: 30px; flex-basis: 30px; }
+    .avm-key-row { gap: 3px; padding-inline: 2px; }
+    .avm-key-tail { font-size: 12px; }
+}
+.avm-root .avm-key-row:only-child [data-act=remove-key] { display: none; }
+@media (max-width: 520px) { .avm-route { grid-template-columns: minmax(0, 1fr); } }
+
+/* One line in the form. Only the credential list scrolls inside this sheet. */
+.avm-root button.avm-key-summary {
+    display: flex; align-items: center; gap: 10px; text-align: left; width: 100%; min-width: 0;
+    background: var(--avm-input-bg); border: 1px solid var(--avm-line); color: var(--avm-accent);
+    border-radius: 10px; padding: 12px; min-height: 46px; font-size: 13px;
+}
+.avm-key-summary span { color: var(--avm-fg); font-size: 14px; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.avm-root button.avm-key-summary:hover { border-color: var(--avm-accent); }
+.avm-managing-keys > .avm-body { overflow: hidden; }
+.avm-keys [hidden] { display: none !important; }
+.avm-key-layer, .avm-drawer-shade { position: absolute; inset: 0; border-radius: inherit; }
+.avm-key-layer { z-index: 100; display: flex; flex-direction: column; justify-content: flex-end; overflow: hidden; }
+.avm-drawer-shade { background: rgba(12,18,34,.44); }
+.avm-key-drawer {
+    position: relative; display: flex; flex-direction: column; gap: 12px;
+    min-height: 0; max-height: min(90%, 640px); padding: 0 14px max(14px,env(safe-area-inset-bottom));
+    border-radius: 20px 20px 0 0; background: var(--avm-bg); color: var(--avm-fg);
+    border-top: 1px solid var(--avm-line); box-shadow: 0 -10px 40px rgb(12 18 34 / 14%);
+    backdrop-filter: blur(20px); transition: transform 160ms ease-out;
+}
+.avm-drawer-title, .avm-key-footer { display: flex; align-items: center; gap: 10px; flex: none; }
+.avm-drawer-title { position: relative; padding-top: 14px; touch-action: none; font-size: 17px; }
+.avm-drawer-title::before { content: ''; position: absolute; left: calc(50% - 20px); top: 7px; width: 40px; height: 4px; background: var(--avm-muted); opacity: .5; border-radius: 8px; }
+.avm-drawer-title button { margin-left: auto; }
+.avm-key-footer { border-top: 1px solid var(--avm-line); padding-top: 12px; }
+.avm-key-footer .avm-btn { flex: 1; min-height: 42px; justify-content: center; }
+.avm-key-list { display: flex; flex-direction: column; overflow-y: auto; overscroll-behavior: contain; min-height: 0; padding: 1px; }
+.avm-key-row { flex: none; }
+.avm-root .avm-keys input[data-role=filter-keys] { flex: none; width: 100%; }
+@media (prefers-reduced-motion: no-preference) {
+    .avm-key-drawer { animation: avm-keys-in .16s ease-out; }
+    @keyframes avm-keys-in { from { opacity: .7; transform: translateY(32px); } to { opacity: 1; transform: none; } }
+}
+@media (max-height: 530px) {
+    .avm-key-drawer { max-height: 100%; gap: 6px; padding-bottom: 6px; }
+    .avm-key-drawer > .avm-hint:not([data-role]) { display: none; }
+    .avm-key-footer { padding-top: 6px; }
+}
+
+/* Filtering should leave the search field and the footer under the user's fingers. */
+.avm-key-drawer.is-long { height: min(90%, 640px); }
+.avm-key-drawer.is-long .avm-key-list { flex: 1 1 auto; }
+.avm-key-drawer [data-role=key-empty] { margin: auto; }
+.avm-key-layer { border-radius: 19px 19px 0 0; }
+@media (max-height: 530px) { .avm-key-drawer.is-long { height: 100%; } }

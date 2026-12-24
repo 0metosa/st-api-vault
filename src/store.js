@@ -69,7 +69,7 @@ export const store = {
     upsert(data) {
         const existing = data.id ? this.get(data.id) : null;
         const changed = existing && (
-            ['url', 'key', 'stMissing'].some(k => k in data && data[k] !== existing[k])
+            ['url', 'key', 'syncTarget', 'apiMode', 'apiSource', 'proxyProtocol', 'stMissing'].some(k => k in data && data[k] !== existing[k])
             || ('stRef' in data && JSON.stringify(data.stRef) !== JSON.stringify(existing.stRef))
         );
         // Credential edits invalidate cached tests; a newly tested draft may supply fresh results.

@@ -82,6 +82,7 @@ export function extImportRef(source, key, url) {
 
 export function profileImportRefs(p) {
     const refs = new Set(p.importRefs);
+    for (const row of p.keyRing || []) if (row.ref) refs.add(row.ref.key + ':' + row.ref.id);
     if (p.stRef?.id) refs.add(p.stRef.key + ':' + p.stRef.id);
     if (p.proxyRef?.hash) refs.add('proxy:' + p.proxyRef.hash);
     if (p.key) {
@@ -94,13 +95,38 @@ export function uid() {
     return Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
 }
 
+// p.key stays the sole credential read by fills, probes and plugin sync.
+// Never attach a secret id to another value when the user edits a row.
+export function keySelection(p, index) {
+    const row = p.keyRing?.[index];
+    if (!row?.value) throw new Error('请先填写这把密钥');
+    return { keyIndex: index, key: row.value };
+}
+
+function normalizeKeys(p) {
+    const rows = Array.isArray(p.keyRing) && p.keyRing.length ? p.keyRing : [{}];
+    const keyIndex = Number.isInteger(p.keyIndex) && p.keyIndex >= 0 && p.keyIndex < rows.length ? p.keyIndex : 0;
+    const keyRing = rows.map((r, i) => {
+        const value = i === keyIndex && typeof p.key === 'string' ? str(p.key) : str(r?.value);
+        const row = { value, note: str(r?.note) };
+        if (value && value === r?.value && r.ref?.id && typeof r.ref.key === 'string') row.ref = { key: r.ref.key, id: r.ref.id };
+        if (i === keyIndex && value && p.stRef?.id && !p.stMissing && p.syncedHash === hashKey(value)) {
+            row.ref = { key: p.stRef.key, id: p.stRef.id };
+        }
+        return row;
+    });
+    return { keyRing, keyIndex, key: keyRing[keyIndex].value };
+}
+
 export function createProfile(p = {}) {
     const now = Date.now();
     return {
         id: str(p.id) || uid(),
         name: str(p.name) || guessName(p.url),
         url: str(p.url),
-        key: str(p.key),
+        ...normalizeKeys(p),
+        apiMode: p.apiMode === 'tc' ? 'tc' : 'cc',
+        apiSource: str(p.apiSource),
         // masked value shown by SillyTavern when the raw key cannot be read
         keyHint: str(p.keyHint),
         importRefs: stringRefs(p.importRefs),
@@ -119,6 +145,7 @@ export function createProfile(p = {}) {
         // name was derived (host / extension id), so a real name found later may replace it
         nameAuto: p.nameAuto === undefined ? looksDerivedName(p) : !!p.nameAuto,
         syncTarget: str(p.syncTarget),
+        proxyProtocol: !p.syncTarget && ['makersuite', 'openai'].includes(p.proxyProtocol) ? p.proxyProtocol : '',
         syncedHash: str(p.syncedHash),
         // places in other extensions' settings that hold this key
         extRefs: Array.isArray(p.extRefs) ? p.extRefs.map(normExtRef).filter(Boolean) : [],
@@ -301,7 +328,7 @@ export function searchProfiles(profiles, query) {
     if (!words.length) return [...profiles];
     return profiles.filter(p => {
         const aliases = sourceNames(p).map(([, name]) => name).join(' ');
-        const hay = `${p.name} ${aliases} ${p.url} ${p.model} ${p.tags.join(' ')} ${p.note}`.toLowerCase();
+        const hay = `${p.name} ${aliases} ${p.url} ${p.model} ${p.tags.join(' ')} ${p.note} ${(p.keyRing || []).map(k => k.note).join(' ')}`.toLowerCase();
         return words.every(w => hay.includes(w));
     });
 }

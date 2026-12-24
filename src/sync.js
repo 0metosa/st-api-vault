@@ -4,7 +4,8 @@
 // Three ST-side sources: secrets.json (API keys), reverse proxy presets (settings.json `proxies`),
 // and other extensions' settings.
 import { store } from './store.js';
-import { st } from './st.js';
+import { initBoundSync, notifyBoundSyncTargets } from './bound-sync.js';
+import { st, SLOT_SOURCE } from './st.js';
 import { proxy } from './proxy.js';
 import { offerCaptures, captureEnabled } from './capture.js';
 import { scanExtensionSettings, readAt, writeAt } from './scan.js';
@@ -27,6 +28,7 @@ let proxyInUse = false;
 
 export function initSync(context) {
     ctx = context;
+    initBoundSync(context);
 }
 
 const observed = new Set();
@@ -118,13 +120,18 @@ function requireLiveProfile(p, sourceRef) {
     throw new Error('此配置已移除，已停止同步');
 }
 
-export function isActiveInST(p) {
+export function isActiveInST(p, { checkModel = true } = {}) {
+    const { source } = st.localProxyInfo(p);
+    if (source && source !== ctx.chatCompletionSettings?.chat_completion_source) return false;
     // Several saved models may share a secret or a proxy. Keep their switch buttons usable.
-    if (isModelProfile(p)) {
-        if (p.model && st.currentModel() !== p.model) return false;
+    if (isModelProfile(p) || p.apiSource) {
+        if (checkModel && p.model && st.currentModel() !== p.model) return false;
         if (p.stRef?.key === 'api_key_custom' && !sameUrl(p.url, ctx.chatCompletionSettings?.custom_url)) return false;
     }
-    if (p.proxyRef && !p.proxyMissing && activeProxy && p.proxyRef.name === activeProxy && st.proxyInUse()) return true;
+    if (p.syncTarget && p.key && store.isOutOfSync(p)) return false;
+    if (!p.syncTarget && p.proxyRef && p.proxyRef.hash === proxyHash(p.url, p.key) && !p.proxyMissing && activeProxy && p.proxyRef.name === activeProxy && st.proxyInUse()) return true;
+    // A previously selected official key does not activate a local proxy.
+    if (p.key && source) return false;
     // Each provider may have an active key even while ST is using a different provider.
     return !!p.stRef && !p.stMissing && activeRefs.has(refKey(p.stRef)) && st.usesSecretSlot(p.stRef.key);
 }
@@ -179,13 +186,13 @@ function importIndex() {
         if (!position.has(p)) position.set(p, position.size);
         if (keyChanged && p.key) add(byKey, p.key, p);
         if (refChanged && p.stRef) add(byRef, refKey(p.stRef), p);
+        if (refChanged) for (const k of p.keyRing) if (k.ref) add(byRef, refKey(k.ref), p);
     };
     for (const p of store.profiles) index(p);
     return {
         index,
-        proxy: r => store.profiles.find(p => !isModelProfile(p) && p.proxyRef?.name === r.name)
-            || store.profiles.find(p => !isModelProfile(p) && p.proxyRef?.hash === r.hash),
-        linked: ref => byRef.get(ref)?.find(p => !isModelProfile(p) && p.stRef && refKey(p.stRef) === ref),
+        proxy: r => store.profiles.find(p => !isModelProfile(p) && p.proxyRef?.name === r.name),
+        linked: ref => byRef.get(ref)?.find(p => !isModelProfile(p) && (p.stRef && refKey(p.stRef) === ref || p.keyRing.some(k => k.ref && refKey(k.ref) === ref))),
         pair: (key, url) => findProfileByPair(byKey.get(key?.trim())?.filter(p => !isModelProfile(p)) || [], key, url),
     };
 }
@@ -234,7 +241,10 @@ function connectionProfileNames() {
     const map = new Map();
     for (const cp of ctx.extensionSettings?.connectionManager?.profiles || []) {
         const id = cp?.['secret-id'];
-        if (id && cp.name && !map.has(id)) map.set(id, { name: String(cp.name), url: String(cp['api-url'] || '') });
+        if (!id || !cp.name) continue;
+        if (cp.mode === 'cc' && cp.proxy && cp.proxy !== 'None' && targetSource(cp) !== 'custom') continue;
+        if (!map.has(id)) map.set(id, { name: String(cp.name), url: String(cp['api-url'] || ''), mode: cp.mode, model: String(cp.model || '') });
+        else if (map.get(id).model !== cp.model) map.get(id).model = '';
     }
     return map;
 }
@@ -295,6 +305,9 @@ export async function collectCandidates({ state, extensions, presets, includeMod
             source: ST_SOURCE,
             provider: c.name,
             name: realName || c.name,
+            apiMode: named?.mode,
+            apiSource: SLOT_SOURCE[c.key] || '',
+            connectionModel: named?.model,
             connectionName: named?.name || '',
             realName,
             label: c.label,
@@ -309,7 +322,7 @@ export async function collectCandidates({ state, extensions, presets, includeMod
             sourceRefs: list.map(refKey),
             choiceGroup,
         };
-        item.existing = lookup.linked(item.ref) || (raw && lookup.pair(raw, item.url)) || null;
+        item.existing = lookup.linked(item.ref) || null;
         items.push(item);
     };
     for (const list of groups.values()) {
@@ -326,10 +339,15 @@ export async function collectCandidates({ state, extensions, presets, includeMod
         for (const pr of proxyList) {
             if (coveredProxies.has(pr.name)) continue;
             const hash = proxyHash(pr.url, pr.password);
+            const info = st.localProxyInfo({ url: pr.url, proxyRef: { name: pr.name } });
             items.push({
                 ref: `proxy:${hash}`,
                 source: PROXY_SOURCE,
                 provider: '代理预设',
+                apiSource: info.source,
+                proxyProtocol: info.source,
+                proxyModel: info.model,
+                connectionName: niceLabel(info.connectionName, pr.password),
                 name: pr.name,
                 realName: pr.name,
                 url: pr.url,
@@ -339,7 +357,7 @@ export async function collectCandidates({ state, extensions, presets, includeMod
                 proxyRef: { name: pr.name, hash },
                 extRefs: [],
                 active: pr.name === selected,
-                existing: lookup.proxy({ name: pr.name, hash }) || lookup.pair(pr.password, pr.url),
+                existing: lookup.proxy({ name: pr.name, hash }),
             });
         }
     } catch (err) {
@@ -420,12 +438,12 @@ function applyImport(items) {
         }
         const p = !it.model && ((it.stRef && lookup.linked(refKey(it.stRef)))
             || (it.proxyRef && lookup.proxy(it.proxyRef))
-            || lookup.pair(it.key, it.url));
+            || (!it.proxyRef && !it.stRef && lookup.pair(it.key, it.url)));
         if (p) {
             const patch = { id: p.id };
             const knownRefs = new Set(p.importRefs);
             if (sourceRefs.some(r => !knownRefs.has(r))) patch.importRefs = [...new Set([...knownRefs, ...sourceRefs])];
-            if (it.stRef && (!p.stRef || p.stMissing)) {
+            if (it.stRef && (!p.stRef || p.stMissing) && (!p.key || p.key === it.key || !p.keyRing.some(k => k.ref && k.ref.id === it.stRef.id))) {
                 patch.stRef = it.stRef;
                 patch.stLabel = it.label || '';
                 patch.stMissing = false;
@@ -438,6 +456,13 @@ function applyImport(items) {
             if (it.proxyRef && (!p.proxyRef || p.proxyMissing)) {
                 patch.proxyRef = it.proxyRef;
                 patch.proxyMissing = false;
+            }
+            if (it.proxyRef && !p.syncTarget && !p.apiSource && it.proxyProtocol
+                && sameUrl(p.url, it.url) && p.key === it.key && (!p.proxyRef || p.proxyRef.name === it.proxyRef.name)) {
+                if (!p.connectionName && it.connectionName) patch.connectionName = it.connectionName;
+                patch.apiSource = it.apiSource;
+                patch.proxyProtocol = it.proxyProtocol;
+                if (!p.model && it.proxyModel) patch.model = it.proxyModel;
             }
             const refs = mergeExtRefs(p.extRefs, it.extRefs || []);
             if (JSON.stringify(refs) !== JSON.stringify(p.extRefs)) patch.extRefs = refs;
@@ -460,7 +485,10 @@ function applyImport(items) {
         const created = store.upsert({
             name: it.name,
             connectionName: it.model ? it.name : it.connectionName,
-            model: it.model,
+            model: it.model || it.proxyModel || it.connectionModel,
+            apiMode: it.apiMode,
+            apiSource: it.apiSource,
+            proxyProtocol: it.proxyProtocol,
             nameAuto: !it.realName,
             url: it.url,
             key: it.key,
@@ -470,7 +498,7 @@ function applyImport(items) {
             stLabel: it.label || '',
             proxyRef: it.proxyRef,
             // Empty = "用于酒馆" goes through a proxy preset. Masked-only secrets fall back to their slot in syncToST.
-            syncTarget: it.model && it.stRef ? it.stRef.key : '',
+            syncTarget: it.stRef?.key || '',
             syncedHash: it.key && it.stRef ? hashKey(it.key) : '',
             extRefs: it.extRefs || [],
             // Only "酒馆" / "反向代理" make useful tags; a plugin's settings id ("st-chatu8") does not.
@@ -561,7 +589,7 @@ async function reconcileProxies(snapshot) {
     const taken = n => store.profiles.some(o => o.proxyRef?.name === n);
 
     for (const p of store.profiles) {
-        if (!p.proxyRef) continue;
+        if (!p.proxyRef || p.syncTarget) continue;
         let pr = byName.get(p.proxyRef.name);
         if (!pr) {
             // Gone under its old name: if the same URL + password sits under a new name, it was renamed in ST.
@@ -595,6 +623,12 @@ async function reconcileProxies(snapshot) {
                 p.modelsAt = 0;
             }
             p.url = pr.url;
+            const match = p.keyRing.findIndex(row => row.value === pr.password);
+            if (match >= 0) p.keyIndex = match;
+            else if (p.keyRing.length > 1) {
+                p.keyIndex = p.keyRing.length;
+                p.keyRing.push({ value: pr.password, note: '酒馆更新' });
+            } else p.keyRing[0] = { value: pr.password, note: p.keyRing[0].note };
             p.key = pr.password;
             p.proxyRef = { name: pr.name, hash };
             changed = true;
@@ -744,31 +778,34 @@ export async function reconcile({ state: snapshot, presets, extensions } = {}) {
 // ---------- vault -> ST / extensions ----------
 
 /** Writes the profile's current key / URL / name into every extension setting it is linked to. */
-function pushToExtensions(p) {
+export function pushToExtensions(p, keyOnly = false) {
     if (!p.key || !p.extRefs.length) return 0;
     const hash = hashKey(p.key);
     const set = (r, prop, value) => {
         const cur = readAt(ctx.extensionSettings, r.segs, prop);
         return typeof cur === 'string' && cur.trim() !== value && writeAt(ctx.extensionSettings, r.segs, prop, value);
     };
-    let n = 0;
+    const updated = [];
     // Recheck after async ST/proxy writes, which may have allowed another extension to edit settings.
     p.extRefs = p.extRefs.filter(r => extensionRefMatches(p, r));
     for (const r of p.extRefs) {
         if (typeof readAt(ctx.extensionSettings, r.segs, r.keyProp) !== 'string') continue;
         let touched = set(r, r.keyProp, p.key);
-        if (r.urlProp && p.url && set(r, r.urlProp, p.url)) touched = true;
+        if (!keyOnly && r.urlProp && p.url && set(r, r.urlProp, p.url)) touched = true;
         // Only names the user set; a host-derived name should not overwrite a channel name.
-        if (r.nameProp && !p.nameAuto && set(r, r.nameProp, p.name)) {
+        if (!keyOnly && r.nameProp && !p.nameAuto && set(r, r.nameProp, p.name)) {
             r.nameSeen = p.name;
             touched = true;
         }
         r.hash = hash;
         if (r.urlProp) r.urlSeen = readAt(ctx.extensionSettings, r.segs, r.urlProp);
-        if (touched) n++;
+        if (touched) updated.push(r);
     }
-    if (n) ctx.saveSettingsDebounced();
-    return n;
+    if (updated.length) {
+        notifyBoundSyncTargets(updated);
+        ctx.saveSettingsDebounced();
+    }
+    return updated.length;
 }
 
 /** Writes URL, password and name back into the linked ST proxy preset. */
@@ -789,14 +826,25 @@ async function pushToProxy(p) {
 }
 
 /** Replaces the linked ST secret with the profile's new key, keeping ST's active choice as it was. */
+function knownId(p, slot) {
+    const row = p.keyRing?.[p.keyIndex];
+    return row?.value === p.key && row.ref?.key === slot ? row.ref.id : null;
+}
+
+function keepSecret(p, slot, id) {
+    return p.keyRing.length > 1 || modelUsesSecret(ctx.extensionSettings, slot, id)
+        || ctx.extensionSettings.connectionManager?.profiles?.some(c => c?.['secret-id'] === id)
+        || store.profiles.some(other => other !== p && (other.stRef?.id === id || other.keyRing.some(r => r.ref?.id === id)));
+}
+
 async function pushKeyToST(p) {
     const { key: slot, id: oldId } = p.stRef;
     const wasActive = activeRefs.has(refKey(p.stRef));
     busyUntil = Date.now() + 3000;
     // The new key is already in the slot: link to that copy instead of adding a duplicate.
-    const same = await st.findSame(slot, p.key);
+    const same = await st.findSame(slot, p.key, knownId(p, slot));
     requireLiveProfile(p);
-    if (same && same.id !== oldId) {
+    if (same) {
         // The old copy is left in ST: a Connection Manager profile may still point at it.
         if (wasActive && !same.active) await st.rotate(slot, same.id);
         p.stRef = { key: slot, id: same.id };
@@ -810,7 +858,7 @@ async function pushKeyToST(p) {
     store.settings.seenRefs.push(`${slot}:${newId}`);
     // writeSecret activates the new value; put ST's previous active key back if this one was not it.
     const prevActive = !wasActive && [...activeRefs].find(r => r.startsWith(`${slot}:`));
-    if (!modelUsesSecret(ctx.extensionSettings, slot, oldId)) await st.remove(slot, oldId);
+    if (!keepSecret(p, slot, oldId)) await st.remove(slot, oldId);
     if (prevActive) await st.rotate(slot, prevActive.slice(slot.length + 1));
     p.stRef = { key: slot, id: newId };
     p.stLabel = p.name;
@@ -821,8 +869,10 @@ async function pushKeyToST(p) {
  * Pushes an edited profile out to ST and linked extensions.
  * @returns {Promise<string[]>} human-readable list of what was updated
  */
-export async function pushProfile(profile, { isNew = false } = {}) {
+export async function pushProfile(profile, { isNew = false, keySwitch = false } = {}) {
     if (!store.get(profile.id) || !store.options.autoSync) return [];
+    const mismatch = st.proxyTargetError(profile);
+    if (mismatch) throw new Error(mismatch);
     // Fresh view of ST first, so we know which key is active and whether ours still exists.
     await reconcile().catch(err => console.warn('[API Vault] reconcile failed', err));
     const p = store.get(profile.id);
@@ -836,12 +886,14 @@ export async function pushProfile(profile, { isNew = false } = {}) {
         if (name) done.push(`酒馆的代理预设「${name}」`);
     }
 
-    if (p.stRef && !p.stMissing) {
-        const keyChanged = p.key && p.syncedHash !== hashKey(p.key) && p.stRef.key === (p.syncTarget || p.stRef.key);
+    if (p.stRef && !p.stMissing && (p.syncTarget === p.stRef.key || (!p.apiSource && !p.syncTarget && !p.proxyRef))) {
+        const keyChanged = p.key && p.syncedHash !== hashKey(p.key) && p.stRef.key === (p.syncTarget || p.stRef.key)
+            && !(p.stRef.key === 'api_key_makersuite' && st.localProxyRoot(p.url));
         if (keyChanged) {
             await pushKeyToST(p);
+            p.keyRing[p.keyIndex].ref = { ...p.stRef };
             done.push(`酒馆「${st.providerName(p.stRef.key)}」的密钥`);
-        } else if (!isModelProfile(p) && p.name !== p.stLabel) {
+        } else if (!keySwitch && !isModelProfile(p) && p.name !== p.stLabel) {
             await st.rename(p.stRef.key, p.stRef.id, p.name);
             p.stLabel = p.name;
             done.push('酒馆里的名称');
@@ -850,13 +902,13 @@ export async function pushProfile(profile, { isNew = false } = {}) {
     }
 
     busyUntil = Date.now() + 3000;
-    if (await pushToProxy(p)) done.push(`酒馆的代理预设「${p.proxyRef.name}」`);
+    if (!p.syncTarget && await pushToProxy(p)) done.push(`酒馆的代理预设「${p.proxyRef.name}」`);
 
-    const n = pushToExtensions(p);
+    const n = keySwitch ? 0 : pushToExtensions(p);
     if (n) done.push(`${n} 个扩展的设置`);
 
     // Editing the model of the profile ST is using right now switches ST's model as well.
-    if (p.model && isActiveInST(p) && st.currentModel() !== p.model && st.applyModel(p.model)) {
+    if (p.model && isActiveInST(p, { checkModel: false }) && st.currentModel() !== p.model && st.applyModel(p.model)) {
         done.push('酒馆当前的模型');
     }
 
@@ -873,6 +925,14 @@ export async function pushProfile(profile, { isNew = false } = {}) {
 export async function syncToST(profile, target, { remember = true } = {}) {
     const p = store.get(profile.id) || profile;
     requireLiveProfile(p);
+    const mismatch = st.proxyTargetError(target ? { ...p, syncTarget: target } : p);
+    if (mismatch) throw new Error(mismatch);
+    const { source } = st.localProxyInfo(p);
+    if (!target && p.apiMode === 'tc') throw new Error('请在酒馆的「API 连接配置」里切换文本补全模型');
+    if (!target && source && p.url && !isModelProfile(p) && typeof document !== 'undefined') st.useSlot('api_key_' + source, { keepProxy: true });
+    if (!target && source && !isModelProfile(p) && source !== ctx.chatCompletionSettings?.chat_completion_source) {
+        throw new Error(`这条代理使用 ${st.providerName('api_key_' + source)}，请先切换酒馆的聊天补全来源。`);
+    }
     const saved = savedTarget(ctx.extensionSettings, p);
     if (!target && saved?.mode === 'tc') throw new Error('请在酒馆的「API 连接配置」里切换文本补全模型');
     if (!target && saved && p.proxyRef && targetSource(saved) !== ctx.chatCompletionSettings?.chat_completion_source) {
@@ -882,7 +942,7 @@ export async function syncToST(profile, target, { remember = true } = {}) {
     const maskedOnly = !p.key && p.stRef && !p.stMissing ? p.stRef.key : '';
     // ST on "自定义（兼容 OpenAI）": fill its own URL + key there and keep the source, rather than switching
     // ST to OpenAI just to use a proxy preset. Only for the default route; an explicit slot choice still wins.
-    const followCustom = !target && !p.syncTarget && p.key && p.url && !isModelProfile(p) ? st.keepsOwnUrl() : '';
+    const followCustom = !target && !source && !p.proxyRef && !p.syncTarget && p.key && p.url && !isModelProfile(p) ? st.keepsOwnUrl() : '';
     const slotTarget = target || (p.syncTarget && p.syncTarget !== 'none' ? p.syncTarget : '') || maskedOnly || followCustom;
 
     // Default: use it through a reverse proxy preset, which is how relays are set up in ST.
@@ -916,7 +976,7 @@ export async function syncToST(profile, target, { remember = true } = {}) {
 
     // The same key may already be stored in this slot (saved by ST's own Connect, another profile, or an
     // earlier switch). Reuse it: writing again only adds another identical row to ST's key list.
-    const same = !unchanged && key ? await st.findSame(slot, key) : null;
+    const same = !unchanged && key ? await st.findSame(slot, key, knownId(p, slot)) : null;
     requireLiveProfile(p);
 
     if (unchanged) {
@@ -932,7 +992,7 @@ export async function syncToST(profile, target, { remember = true } = {}) {
         if (!id) throw new Error('酒馆没有接受这个密钥');
         requireLiveProfile(p, slot + ':' + id);
         // The old copy of this profile in the same slot is now stale.
-        if (linked && !modelUsesSecret(ctx.extensionSettings, slot, p.stRef.id)) await st.remove(slot, p.stRef.id).catch(() => {});
+        if (linked && !keepSecret(p, slot, p.stRef.id)) await st.remove(slot, p.stRef.id).catch(() => {});
         requireLiveProfile(p, slot + ':' + id);
         store.upsert({ id: p.id, syncTarget, stLabel: p.name, stMissing: false });
         store.markSynced(p.id, { key: slot, id });

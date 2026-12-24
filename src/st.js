@@ -4,6 +4,7 @@
 import { hostOf } from './vault.js';
 import { setFieldValue } from './detect.js';
 import { extensionRoot } from './extension-path.js';
+import { targetSource } from './model-targets.js';
 
 let ctx = null;
 let modPromise = null;
@@ -45,7 +46,7 @@ const PROVIDERS = {
 const MODEL_FIELD = { makersuite: 'google' };
 
 // Secret slot -> the chat completion source that reads it (ST's apiSourceConfig in openai.js).
-const SLOT_SOURCE = {
+export const SLOT_SOURCE = {
     api_key_opencode: 'opencode',
     api_key_openai: 'openai', api_key_claude: 'claude', api_key_openrouter: 'openrouter', api_key_ai21: 'ai21',
     api_key_makersuite: 'makersuite', api_key_vertexai: 'vertexai', api_key_mistralai: 'mistralai',
@@ -58,7 +59,7 @@ const SLOT_SOURCE = {
 };
 
 // Chat completion sources that honour the reverse proxy settings (ST's proxySupportedSources).
-const PROXY_SOURCES = new Set(['claude', 'openai', 'mistralai', 'makersuite', 'vertexai', 'deepseek', 'xai', 'zai', 'moonshot']);
+export const PROXY_SOURCES = new Set(['claude', 'openai', 'mistralai', 'makersuite', 'vertexai', 'deepseek', 'xai', 'zai', 'moonshot']);
 
 // URLs, ids and JSON blobs live in the same store but are not pasteable API keys.
 const NOT_A_KEY = /_url$|_id$|_json$/;
@@ -104,6 +105,46 @@ export const st = {
     providerUrl(key) {
         if (key === 'api_key_custom') return ctx.chatCompletionSettings?.custom_url || '';
         return PROVIDERS[key]?.[1] || '';
+    },
+
+    // A proxy preset owns a URL and password, not a protocol. Never borrow the
+    // current chat source for another preset (especially during "test all").
+    localProxyInfo(p) {
+        if (p.syncTarget || p.apiMode === 'tc') return {};
+        const name = !p.proxyMissing && p.proxyRef?.name;
+        const profiles = ctx?.extensionSettings?.connectionManager?.profiles;
+        const matches = name && name !== 'None' && Array.isArray(profiles)
+            ? profiles.filter(c => c?.mode === 'cc' && c.proxy === name) : [];
+        const sources = new Set(matches.map(targetSource));
+        const source = p.apiSource || (this.localProxyRoot(p.url) && p.proxyProtocol) || (sources.size === 1 ? [...sources][0] : '');
+        if (!PROXY_SOURCES.has(source)) return {};
+        const models = new Set(matches.filter(c => targetSource(c) === source).map(c => String(c.model || '').trim()));
+        const connectionName = matches.length === 1 && targetSource(matches[0]) === source ? String(matches[0].name || '') : '';
+        return { source, model: models.size === 1 ? [...models][0] : '', connectionName };
+    },
+
+    localGoogleProxy(p) {
+        return this.localProxyInfo(p).source === 'makersuite';
+    },
+
+    localProxyRoot(url) {
+        return /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?\/*$/i.test(url || '');
+    },
+
+    proxyTargetError(p) {
+        if (!p.syncTarget && p.apiSource && p.apiMode !== 'tc' && !PROXY_SOURCES.has(p.apiSource)) {
+            return '这个来源不支持反向代理，请检查连接方式。';
+        }
+        if (!p.syncTarget && p.apiSource === 'makersuite' && !/^https?:\/\/[^/?#]+(?:\/[^?#]*)?$/i.test(p.url)) {
+            return '请填写 Google AI Studio 反向代理地址。';
+        }
+        if (p.syncTarget === 'api_key_makersuite' && this.localProxyRoot(p.url)) {
+            return '本地 Google 代理请选择 Google AI Studio 反向代理，代理密码不能写入官方密钥栏。';
+        }
+        if (!p.syncTarget && !p.apiSource && p.proxyProtocol === 'makersuite' && !this.localProxyRoot(p.url)) {
+            return '本机 Google 反代请填写本机根地址，例如 http://127.0.0.1:8080。其他地址请选普通反向代理预设。';
+        }
+        return '';
     },
 
     /** Picks the ST secret slot a URL most likely belongs to. */
@@ -198,11 +239,12 @@ export const st = {
      * written again. ST's writeSecret always appends, and every append is one more row in its key list.
      * Only exact matches count: with keys hidden (no allowKeysExposure) nothing can be compared safely.
      */
-    async findSame(key, value) {
+    async findSame(key, value, knownId = null) {
         if (!value) return null;
         const state = await this.state().catch(() => null);
         const list = Array.isArray(state?.[key]) ? state[key] : [];
-        return list.find(s => s.value && !s.value.includes('*') && s.value === value) || null;
+        return list.find(s => knownId && s.id === knownId && (!s.value || s.value.includes('*') || s.value === value))
+            || list.find(s => s.value && !s.value.includes('*') && s.value === value) || null;
     },
 
     /**
@@ -361,7 +403,7 @@ export const st = {
      * success but the chat kept going to the previous relay.
      * @returns {string} what had to change, '' when nothing did
      */
-    useSlot(slot) {
+    useSlot(slot, { keepProxy = false } = {}) {
         const source = SLOT_SOURCE[slot];
         const selector = document.getElementById('chat_completion_source');
         if (!source || !selector || ![...selector.options].some(option => option.value === source)) return '';
@@ -378,11 +420,11 @@ export const st = {
         const changed = [];
         // getContext() is a snapshot; the live API is whatever ST's own selector shows.
         if (currentMainApi() !== 'openai' && pick('main_api', 'openai')) changed.push('切到聊天补全');
-        if (pick('chat_completion_source', source)) changed.push('切换聊天补全来源');
-        // The key slot is ignored while a proxy preset is active for this source; drop back to "None".
-        if (s?.reverse_proxy && PROXY_SOURCES.has(source) && pick('openai_proxy_preset', 'None')) {
+        // Clear a previous relay before the host reconnects to a different provider.
+        if (s?.reverse_proxy && (!keepProxy || s.chat_completion_source !== source) && pick('openai_proxy_preset', 'None')) {
             changed.push('关闭反向代理预设');
         }
+        if (pick('chat_completion_source', source)) changed.push('切换聊天补全来源');
         return changed.join('、');
     },
 

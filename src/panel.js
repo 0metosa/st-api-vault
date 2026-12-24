@@ -1,11 +1,14 @@
 // The manager panel: a side dock that lists profiles, edits them, imports from SillyTavern
 // and always shows which field a click on "填入" would go to.
+import { drawerOpen, openKeys, closeKeys, updateSummary, filterKeys, addKey, removeKey } from './key-drawer.js';
+import { routeFor, routeFields, changeRoute, keyFields, readKeys, keyTail, selectedInput, keyPicker } from './credentials.js';
+import { keySelection, hashKey } from './vault.js';
 import { store } from './store.js';
 import { makeBackup, readBackup, restoreBackup, MAX_BACKUP_BYTES } from './backup.js';
 import { st } from './st.js';
 import { modelUsesSecret } from './model-targets.js';
 import { presetProtection } from './preset.js';
-import { collectCandidates, importItems, syncToST, resolveKey, pushProfile, reconcile, isActiveInST, linkExtensionsFor } from './sync.js';
+import { collectCandidates, importItems, syncToST, resolveKey, pushProfile, pushToExtensions, reconcile, isActiveInST, linkExtensionsFor } from './sync.js';
 import { probe } from './probe.js';
 import { KIND_LABEL, syncBinding, syncProfileFields } from './fill.js';
 import { isCompact, isTouch, swipeToClose, trackViewport, syncViewport, createFab, normalizeFabSize } from './sheet.js';
@@ -167,6 +170,7 @@ function fillTip() {
     </div>`;
 }
 
+const switching = new Set();
 function card(p, bindings) {
     const out = store.isOutOfSync(p);
     const synced = p.stRef && !out;
@@ -200,7 +204,7 @@ function card(p, bindings) {
                 <button type="button" class="avm-icon-btn" data-act="move-up" title="上移" aria-label="上移 ${esc(p.name)}"><i class="fa-solid fa-chevron-up"></i></button>
                 <button type="button" class="avm-icon-btn" data-act="move-down" title="下移" aria-label="下移 ${esc(p.name)}"><i class="fa-solid fa-chevron-down"></i></button>
             </span>` : ''}
-            <button type="button" class="avm-icon-btn" data-act="edit" title="编辑" aria-label="编辑 ${esc(p.name)}"><i class="fa-solid fa-pen"></i></button>
+            <button type="button" class="avm-icon-btn" ${switching.has(p.id) ? 'disabled' : ''} data-act="edit" title="编辑" aria-label="编辑 ${esc(p.name)}"><i class="fa-solid fa-pen"></i></button>
             ${armedDelete === p.id
                 ? `<button type="button" class="avm-btn is-confirm" data-act="card-delete" title="再点一次删除" aria-label="确认删除 ${esc(p.name)}"><i class="fa-solid fa-trash"></i>确认删除</button>`
                 : `<button type="button" class="avm-icon-btn is-danger" data-act="card-delete" title="删除" aria-label="删除 ${esc(p.name)}"><i class="fa-solid fa-trash"></i></button>`}`}
@@ -213,6 +217,7 @@ function card(p, bindings) {
                 <i class="fa-solid fa-key"></i><span class="avm-mono">${esc(keyText || '—')}</span><i class="fa-regular fa-copy avm-field-copy"></i>
             </button>
         </div>
+        ${keyPicker(p, selecting || switching.has(p.id))}
         ${badges || p.tags.length ? `<div class="avm-card-meta">${badges}${p.tags.map(x => `<span class="avm-tag">#${esc(x)}</span>`).join('')}</div>` : ''}
         <div class="avm-card-actions">
             <button type="button" class="avm-btn is-primary" data-act="sync" ${(p.key || (p.stRef && !p.stMissing) || (p.proxyRef && !p.proxyMissing)) && !active ? '' : 'disabled'} title="${active ? '酒馆已经在用这个配置' : '按此配置的「在酒馆里怎么用」设置启用'}">
@@ -248,7 +253,7 @@ function testSection(p) {
             </button>
             ${status}
         </div>
-        <span class="avm-hint">只请求一次模型列表来验证地址和密钥，不会生成内容，不消耗额度。连上后模型可以在下面的「模型」框里直接选。</span>
+        <span class="avm-hint">这里只获取模型列表。取不到列表时，也可以手填模型并保存。</span>
     </div>`;
 }
 
@@ -321,11 +326,7 @@ function batchFoot(list) {
 function editView() {
     const p = editId ? store.get(editId) : null;
     const v = p || { name: '', url: '', key: '', model: '', tags: [], note: '', syncTarget: '', keyHint: '', stRef: null };
-    const slots = st.secretKeys();
-    const current = v.syncTarget;
-    if (current && !slots.includes(current)) slots.unshift(current);
-    const bindings = p ? store.bindingsFor(p.id) : [];
-    const keyPlaceholder = !v.key && v.stRef ? `酒馆里已保存（${v.keyHint || '掩码'}），原文不可见` : 'sk-...';
+    const route = routeFor(v);
     const models = probeState ? (probeState.models || []) : (p?.models || []);
 
     return `
@@ -342,16 +343,11 @@ function editView() {
             <label class="avm-label">名称
                 <input name="name" type="text" value="${esc(v.name)}" placeholder="留空则用网站域名">
             </label>
-            <label class="avm-label">API 地址
-                <input name="url" type="text" inputmode="url" value="${esc(v.url)}" placeholder="https://api.openai.com/v1" spellcheck="false">
+            ${routeFields(v)}
+            <label class="avm-label"><span data-role="address-title">${route.slot ? 'API 地址' : '代理服务器 URL'}</span>
+                <input name="url" data-default-url="${esc(route.slot && route.slot !== 'api_key_custom' ? st.providerUrl(route.slot) : '')}" type="text" inputmode="url" value="${esc(v.url)}" placeholder="https://api.openai.com/v1" spellcheck="false">
             </label>
-            <label class="avm-label">密钥
-                <span class="avm-input-group">
-                    <input name="key" type="text" class="avm-masked" value="${esc(v.key)}" placeholder="${esc(keyPlaceholder)}" spellcheck="false" autocomplete="off" autocapitalize="off" data-lpignore="true" data-1p-ignore data-bwignore data-form-type="other">
-                    <button type="button" class="avm-icon-btn" data-act="toggle-key" title="显示 / 隐藏" aria-label="显示或隐藏密钥"><i class="fa-solid fa-eye"></i></button>
-                    ${!v.key && v.stRef ? '<button type="button" class="avm-icon-btn" data-act="reveal" title="尝试从酒馆读取原文" aria-label="从酒馆读取密钥原文"><i class="fa-solid fa-unlock"></i></button>' : ''}
-                </span>
-            </label>
+            ${keyFields(v)}
             ${testSection(p)}
             <div class="avm-grid2">
                 <div class="avm-label">模型（可选）
@@ -365,15 +361,6 @@ function editView() {
                     <input name="tags" type="text" value="${esc(v.tags.join(', '))}" placeholder="主力, 翻译, 备用">
                 </label>
             </div>
-            <label class="avm-label">在酒馆里怎么用
-                <select name="syncTarget">
-                    <option value="" ${current ? '' : 'selected'}>反向代理预设（推荐）</option>
-                    <optgroup label="高级：写进下面的 API 密钥栏">
-                        ${slots.map(k => `<option value="${esc(k)}" ${k === current ? 'selected' : ''}>${esc(st.providerName(k))} 密钥</option>`).join('')}
-                    </optgroup>
-                </select>
-                <span class="avm-hint">默认存成酒馆「反向代理 → 代理预设」里的一项，点「用于酒馆」就是在下拉框里选中它。酒馆当前的聊天补全来源是「自定义（兼容 OpenAI）」时，会直接填进它的端点和密钥，来源保持不变。只有直接用官方 API、不走反代时，才需要选下面的密钥栏。</span>
-            </label>
             <label class="avm-label">备注
                 <textarea name="note" rows="2" placeholder="额度、到期时间、用途……">${esc(v.note)}</textarea>
             </label>
@@ -421,6 +408,7 @@ function importView() {
             <span class="avm-row-text">
                 <span class="avm-row-name">${esc(it.name)}${it.active ? ' · 酒馆在用' : ''}</span>
                 ${sourceNamesHtml(it)}
+                ${it.apiSource ? `<span class="avm-row-sub">${esc(st.providerName('api_key_' + it.apiSource))} · ${it.proxyRef ? '反向代理' : it.apiSource === 'custom' ? '自定义端点' : '密钥'}${it.proxyModel || it.connectionModel ? ' · ' + esc(it.proxyModel || it.connectionModel) : ''}</span>` : ''}
                 ${it.model ? `<span class="avm-row-sub">${esc(it.model)}</span><span class="avm-row-sub">${esc(detail)}</span>`
                     : `<span class="avm-row-sub">${esc(it.source)} · ${esc(tail)}${it.copies > 1 ? ' · 相同密钥 ' + it.copies + ' 份' : ''}</span>`}
                 ${label ? `<small>${esc(label)}</small>` : ''}
@@ -464,7 +452,7 @@ function settingsView() {
                     <button type="button" class="avm-btn" data-act="export-backup" ${backupBusy || !store.profiles.length ? 'disabled' : ''}><i class="fa-solid fa-download"></i>导出备份</button>
                     <button type="button" class="avm-btn" data-act="restore-backup" ${backupBusy ? 'disabled' : ''}><i class="fa-solid fa-file-arrow-up"></i>从文件恢复</button>
                 </div>
-                <small>备份文件含明文密钥，请私下保管。恢复时合并到当前列表，跳过相同配置。</small>
+                <small>备份文件含所有密钥原文和备注，请私下保管。恢复时合并到当前列表，跳过相同配置。</small>
                 <div role="status">${backupMessage ? `<small>${esc(backupMessage)}</small>` : ''}</div>
                 ${backupSkipped.length ? `<details><summary>查看未备份的 ${backupSkipped.length} 项</summary><ul>${backupSkipped.map(n => `<li>${esc(n)}</li>`).join('')}</ul></details>` : ''}
             </fieldset>
@@ -488,7 +476,7 @@ function settingsView() {
             ${row('autoFillBound', '自动填入已绑定的配置', '框是空的、之前在这里用过某个配置时，一点进去就自动填好')}
             ${row('capture', '发现新密钥时提示保存', '酒馆新增密钥或反向代理预设、插件保存可识别的 API 配置、手动填写新密钥时，弹窗询问是否新增。开启自动导入会跳过弹窗。')}
             ${row('autoImport', '自动导入新密钥', '开启后直接收录可识别的新配置，跳过保存弹窗。启动时也会检查已有配置，曾从管理器删除的记录会跳过。')}
-            ${row('autoSync', '改动自动同步回去', '在管理器里改了密钥、地址或名称，保存时同步更新酒馆里对应的密钥和用到它的扩展设置')}
+            ${row('autoSync', '改动自动同步回去', '保存改动时更新酒馆和扩展。主动切换密钥时，已绑定插件始终跟随。')}
             ${row('autoConnect', '启动后自动连接 API', '重新进入酒馆后，如果没有连上，自动按一次上次成功连接时的「连接」按钮（只在接口和来源没变时，最多试 3 次）')}
             <div class="avm-switch-row">
                 <span><b>清理酒馆里重复的密钥</b><small>每组保留一份，优先保留正在用的密钥。「仅保存模型」引用的记录也会保留。只有酒馆允许读取密钥原文时才能比对。</small></span>
@@ -669,14 +657,20 @@ async function startImport() {
 function readForm(form) {
     const f = new FormData(form);
     const get = k => String(f.get(k) || '').trim();
+    const saved = editId && store.get(editId);
+    const target = form.elements.syncTarget.value;
+    const source = form.elements.apiSource.value;
     return {
         name: get('name'),
         url: get('url') ? normalizeUrl(get('url')) : '',
-        key: get('key'),
+        ...readKeys(form, saved),
+        apiMode: form.elements.apiMode.value,
+        apiSource: source.startsWith('slot:') ? '' : source,
         model: get('model'),
         tags: parseTags(get('tags')),
         note: String(f.get('note') || ''),
-        syncTarget: get('syncTarget'),
+        syncTarget: target,
+        proxyProtocol: !target && ['openai', 'makersuite'].includes(source) ? source : '',
     };
 }
 
@@ -684,22 +678,41 @@ async function saveForm(form) {
     const data = readForm(form);
     const savingId = editId;
     const existing = editId && store.get(editId);
+    if (existing && switching.has(existing.id)) return toastr.warning('正在切换，请稍候', TITLE);
+    if (data.keyRing.length > 1 && data.keyRing.some(k => !k.value)) return toastr.warning('请填好每一把密钥，或移除空行', TITLE);
+    if (new Set(data.keyRing.map(k => k.value)).size !== data.keyRing.length) return toastr.warning('这条配置里有重复密钥', TITLE);
+    const error = st.proxyTargetError(data);
+    if (error) return toastr.warning(error, TITLE);
+    const keySwitch = existing && existing.key !== data.key && (existing.keyRing.length > 1 || data.keyRing.length > 1);
+    const sameDestination = existing && data.url === normalizeUrl(existing.url) && data.name === existing.name
+        && data.model === existing.model && data.syncTarget === routeFor(existing).slot && data.apiSource === routeFor(existing).source;
+    const keyOnly = keySwitch && sameDestination;
+    const metadataOnly = sameDestination && data.key === existing.key;
+    if (existing && data.url === normalizeUrl(existing.url)) data.url = existing.url;
+    if (existing && data.syncTarget !== routeFor(existing).slot) {
+        if (!data.key && existing.stRef) return toastr.warning('更换连接方式前，请先补填密钥原文', TITLE);
+        Object.assign(data, { proxyRef: null, proxyMissing: false, stRef: null, stMissing: false, keyHint: '', syncedHash: '' });
+        for (const row of data.keyRing) delete row.ref;
+    }
     if (!data.url && !data.key && !existing?.stRef) {
         toastr.warning('地址和密钥至少填一个', TITLE);
         return;
     }
-    const dup = findDuplicate(store.profiles.filter(p => p.id !== editId), data);
+    const dup = !metadataOnly && findDuplicate(store.profiles.filter(p => p.id !== editId), data);
     if (dup && !(await confirmDialog('有重复的配置', `「${dup.name}」已经是同一个${data.key ? '密钥' : '地址'}，还要再存一份吗？`))) return;
     if (form !== root.querySelector('[data-role="editor"]') || editId !== savingId) return;
     // Keep the ST-only key when the field was left empty for a profile imported with a mask.
-    if (existing && !data.key && existing.stRef) delete data.key;
+    if (existing && !data.key && existing.stRef) {
+        data.key = existing.key;
+        data.keyRing[0].value = existing.key;
+    }
     // A successful test in the editor already fetched the models; keep them.
     if (testedDraftMatches(form)) Object.assign(data, { models: probeState.models, modelsAt: Date.now(), health: probeState.health });
     // A name typed by the user is never replaced by names found later in ST or extensions.
     const typedName = !!data.name && data.name !== existing?.name;
     if (typedName || !data.name) data.nameAuto = !data.name;
     // Find plugin settings still holding the old key before it is replaced, so they get the new one too.
-    if (existing) {
+    if (existing && !keySwitch && !metadataOnly) {
         try {
             linkExtensionsFor(existing.id);
         } catch (err) {
@@ -708,22 +721,45 @@ async function saveForm(form) {
     }
     // Models starred before the first save belong to the new profile.
     if (!existing && draftFavs.length) data.favModels = draftFavs;
+    if (existing && !metadataOnly) switching.add(existing.id);
     const p = store.upsert({ ...data, id: editId || undefined });
     go('list');
+    if (metadataOnly) return toastr.success('已保存配置', TITLE, { timeOut: 1600 });
+    await syncSaved(p, { isNew: !existing, keySwitch, keyOnly });
+}
 
-    let pushed = [];
+async function switchKey(select) {
+    const p = store.get(select.closest('[data-id]').dataset.id);
+    const index = Number(select.value);
+    if (!p || selecting || switching.has(p.id) || p.keyIndex === index || !p.keyRing[index]?.value) return;
+    switching.add(p.id);
+    store.upsert({ id: p.id, ...keySelection(p, index) });
+    await syncSaved(p, { keySwitch: true, keyOnly: true });
+}
+
+async function syncSaved(p, { isNew = false, keySwitch = false, keyOnly = false }) {
+    const pushed = [];
     try {
-        pushed = await pushProfile(p, { isNew: !existing });
-        // Plugin windows open right now show the new URL / key at once; closed ones update on next focus.
-        if (store.options.autoSync) {
-            const n = await syncProfileFields(p.id);
+        // A deliberate key choice also updates registered plugins when host auto-sync is off.
+        if (keySwitch) {
+            const n = pushToExtensions(p, keyOnly);
+            store.save();
+            if (n) pushed.push(`${n} 个扩展的设置`);
+        }
+        if (store.options.autoSync || keySwitch) {
+            const n = await syncProfileFields(p.id, { keysOnly: keyOnly });
             if (n) pushed.push(`${n} 个打开着的插件输入框`);
         }
+        pushed.push(...await pushProfile(p, { isNew, keySwitch }));
     } catch (err) {
         toastr.error(`已保存，但同步失败：${esc(err.message || String(err))}`, TITLE);
         return;
+    } finally {
+        switching.delete(p.id);
+        if (view === 'list') render();
     }
-    toastr.success(pushed.length ? `已保存「${esc(p.name)}」，并更新了${esc(pushed.join('、'))}` : `已保存「${esc(p.name)}」`, TITLE, { timeOut: 2200 });
+    const action = keySwitch ? '已切换密钥' : '已保存';
+    toastr.success(`${action}「${esc(p.name)}」${pushed.length ? '，并更新了' + esc(pushed.join('、')) : ''}`, TITLE, { timeOut: 2200 });
 }
 
 /**
@@ -735,14 +771,14 @@ function editorDraft(form) {
     const saved = editId && store.get(editId);
     if (!saved) return data;
     const sameKey = data.key === saved.key || (!data.key && !!saved.stRef);
-    if (sameKey && (data.url || '') === (saved.url || '')) return { ...saved, ...data, key: data.key || saved.key };
+    if (sameKey && data.syncTarget === saved.syncTarget && data.apiSource === saved.apiSource && data.proxyProtocol === saved.proxyProtocol && (data.url || '') === (saved.url || '')) return { ...saved, ...data, key: data.key || saved.key };
     return { ...data, key: data.key || (sameKey ? saved.key : ''), stRef: sameKey ? saved.stRef : null, stMissing: saved.stMissing };
 }
 
 function probeSignature(form) {
     const p = editorDraft(form);
     // Reading a masked ST secret may populate the store without changing this form.
-    return JSON.stringify([p.url, readForm(form).key, p.syncTarget, p.stRef?.key, p.stRef?.id, !!p.stMissing]);
+    return JSON.stringify([p.url, readForm(form).key, p.apiSource, p.syncTarget, p.proxyProtocol, p.stRef?.key, p.stRef?.id, !!p.stMissing]);
 }
 
 function invalidateEditorTest() {
@@ -1192,12 +1228,29 @@ async function onClick(e) {
             }
             return;
         }
+        case 'open-keys':
+            closeModelMenu();
+            form.dataset.keyStamp = hashKey(selectedInput(form).value.trim());
+            return openKeys(form);
+        case 'done-keys':
+            if (closeKeys(form, true) && form.dataset.keyStamp !== hashKey(selectedInput(form).value.trim())) invalidateEditorTest();
+            return;
+        case 'cancel-keys': return closeKeys(form);
+        case 'add-key': return addKey(form);
+        case 'remove-key': return removeKey(form, el);
         case 'toggle-key': {
-            const input = form?.querySelector('[name="key"]');
-            if (!input) return;
-            // Masked with CSS, not type="password": a password field makes the browser offer to save it.
-            const masked = input.classList.toggle('avm-masked');
-            el.querySelector('i').className = `fa-solid ${masked ? 'fa-eye' : 'fa-eye-slash'}`;
+            const input = el.closest('.avm-key-row').querySelector('[name=key]');
+            if (!input.value && el.parentElement.querySelector('[data-act=reveal]')) return toastr.warning('只有酒馆掩码，点解锁按钮尝试读取原文', TITLE);
+            const show = input.type === 'password';
+            input.type = show ? 'text' : 'password';
+            if (show) {
+                input.focus({ preventScroll: true });
+                input.setSelectionRange(0, 0);
+                input.scrollLeft = 0;
+            }
+            el.setAttribute('aria-pressed', String(show));
+            el.setAttribute('aria-label', show ? '隐藏这把密钥' : '查看这把密钥');
+            el.querySelector('i').className = show ? 'fa-solid fa-eye-slash' : 'fa-solid fa-eye';
             return;
         }
         case 'reveal': {
@@ -1207,7 +1260,8 @@ async function onClick(e) {
             const key = cur && await resolveKey(cur);
             if (epoch !== editorEpoch || form !== root.querySelector('[data-role="editor"]') || signature !== probeSignature(form)) return;
             if (key) {
-                form.querySelector('[name="key"]').value = key;
+                el.closest('.avm-key-row').querySelector('[name=key]').value = key;
+                el.closest('.avm-key-row').querySelector('.avm-key-tail').textContent = keyTail(key);
                 invalidateEditorTest();
                 toastr.success('已从酒馆读到密钥原文', TITLE, { timeOut: 1500 });
             } else {
@@ -1219,7 +1273,7 @@ async function onClick(e) {
             const { url, key } = parseCredentialText(form.querySelector('[data-role="paste"]').value);
             if (!url && !key) return toastr.warning('没认出地址或密钥', TITLE);
             if (url) form.querySelector('[name="url"]').value = url;
-            if (key) form.querySelector('[name="key"]').value = key;
+            if (key) { selectedInput(form).value = key; updateSummary(form); }
             invalidateEditorTest();
             const name = form.querySelector('[name="name"]');
             if (!name.value && url) name.placeholder = hostOf(url);
@@ -1432,6 +1486,11 @@ async function onClick(e) {
 }
 
 function onInput(e) {
+    if (e.target.dataset.role === 'filter-keys') return filterKeys(e.target.form);
+    if (drawerOpen(root)) {
+        if (e.target.name === 'key') e.target.parentElement.querySelector('.avm-key-tail').textContent = keyTail(e.target.value);
+        return;
+    }
     if (e.target.dataset.role === 'fab-size') {
         fabSizeEditing = true;
         const size = normalizeFabSize(Number(e.target.value));
@@ -1454,6 +1513,7 @@ function onInput(e) {
 
 function onChange(e) {
     const t = e.target;
+    if (drawerOpen(root)) return;
     if (t.dataset.role === 'backup-file') {
         const file = t.files?.[0];
         t.value = '';
@@ -1487,7 +1547,9 @@ function onChange(e) {
         if (focused) root.querySelector('[data-role="fab-size"]')?.focus({ preventScroll: true });
         return;
     }
-    if (view === 'edit' && ['url', 'key', 'syncTarget'].includes(t.name)) invalidateEditorTest();
+    if (t.dataset.role === 'key-switch') return void switchKey(t);
+    if (view === 'edit' && ['apiSource', 'syncTarget'].includes(t.name)) changeRoute(t.form, t.name === 'apiSource');
+    if (view === 'edit' && ['url', 'key', 'activeKey', 'apiSource', 'syncTarget'].includes(t.name)) invalidateEditorTest();
     if (t.dataset.opt) store.setOption(t.dataset.opt, t.checked);
     if (t.dataset.pick !== undefined && importState) {
         const i = Number(t.dataset.pick);
@@ -1650,6 +1712,7 @@ export function openPanel() {
 }
 
 export function closePanel() {
+    if (drawerOpen(root)) return closeKeys(root.querySelector('[data-role=editor]'));
     closeModelMenu();
     root.classList.remove('is-open');
     root.setAttribute('aria-hidden', 'true');
@@ -1716,13 +1779,15 @@ export function initPanel(context) {
     root.addEventListener('change', onChange);
     root.addEventListener('submit', e => {
         e.preventDefault();
+        if (drawerOpen(root)) return;
         saveForm(e.target).catch(err => console.error('[API Vault]', err));
     });
     root.addEventListener('keydown', e => {
         if (e.key === 'Escape') {
             e.preventDefault();
             e.stopPropagation();
-            if (modelSheetOpen()) closeModelMenu();
+            if (drawerOpen(root)) closeKeys(root.querySelector('[data-role=editor]'));
+            else if (modelSheetOpen()) closeModelMenu();
             else if (view !== 'list') go('list');
             else closePanel();
         }

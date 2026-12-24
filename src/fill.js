@@ -99,6 +99,7 @@ function flash(el) {
  * `place` is where the field lives (plugin + path), recorded now so it can be shown while the plugin is closed.
  */
 function bindingEntry(el, kind, profileId) {
+    if (ST_PROXY_FIELDS.has(el.id) || stKeySlot(el)) return null;
     const fp = rememberField(el);
     const value = String(el.value || '').trim();
     const place = fieldPlace(el, { opener: openerFor(el) });
@@ -188,6 +189,11 @@ function findField(fp, kind) {
 async function writeBound(fp, b, el, { force = false } = {}) {
     const p = store.get(b.profileId);
     if (!p) return 'nodata';
+    if (ST_PROXY_FIELDS.has(el.id) || stKeySlot(el)) return 'skip';
+    if (!force && b.kind === KIND.KEY) {
+        const url = findPartner(el, KIND.URL)?.value.trim();
+        if (url && p.url && !sameUrl(url, p.url)) return 'skip';
+    }
     const want = b.kind === KIND.URL ? p.url : await resolveKey(p);
     if (!want) return 'nodata';
     const cur = String(el.value || '').trim();
@@ -221,9 +227,10 @@ export async function syncBinding(fp) {
 }
 
 /** Updates every open bound field of a profile. Returns how many were changed. */
-export async function syncProfileFields(profileId, { force = false } = {}) {
+export async function syncProfileFields(profileId, { force = false, keysOnly = false } = {}) {
     let n = 0;
     for (const [fp, b] of store.bindingsFor(profileId)) {
+        if (keysOnly && b.kind !== KIND.KEY) continue;
         const el = findField(fp, b.kind);
         if (el && (await writeBound(fp, b, el, { force })) === 'done') n++;
     }
@@ -295,6 +302,10 @@ export async function fillProfile(profile, el = target?.el, { quiet = false, kee
     const slot = stKeySlot(kind === KIND.KEY ? el : findPartner(el, KIND.KEY));
     if (slot) {
         if (quiet) return false;
+        if (!profile.syncTarget && (profile.apiSource || profile.proxyRef) && slot !== 'api_key_custom') {
+            toastr.warning('该配置使用反向代理，请从代理密码框选择，或点「用于酒馆」。', TITLE);
+            return false;
+        }
         try {
             const what = await syncToST(profile, slot, { remember: false });
             const cur = store.get(profile.id) || profile;
@@ -1025,6 +1036,7 @@ async function maybeAutoFill(el) {
  * Returns true when it matched a profile.
  */
 function autoBind(el, kind) {
+    if (ST_PROXY_FIELDS.has(el.id) || stKeySlot(el)) return false;
     const { key, url, partner } = readPair(el, kind);
     if (key.length < 8 || UUID.test(key)) return false;
     const p = findProfileByPair(store.profiles, key, url);

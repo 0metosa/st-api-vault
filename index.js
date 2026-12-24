@@ -68,6 +68,7 @@ function extImportRef(source, key, url) {
 }
 function profileImportRefs(p) {
   const refs = new Set(p.importRefs);
+  for (const row of p.keyRing || []) if (row.ref) refs.add(row.ref.key + ":" + row.ref.id);
   if (p.stRef?.id) refs.add(p.stRef.key + ":" + p.stRef.id);
   if (p.proxyRef?.hash) refs.add("proxy:" + p.proxyRef.hash);
   if (p.key) {
@@ -78,13 +79,34 @@ function profileImportRefs(p) {
 function uid() {
   return Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
 }
+function keySelection(p, index) {
+  const row = p.keyRing?.[index];
+  if (!row?.value) throw new Error("请先填写这把密钥");
+  return { keyIndex: index, key: row.value };
+}
+function normalizeKeys(p) {
+  const rows = Array.isArray(p.keyRing) && p.keyRing.length ? p.keyRing : [{}];
+  const keyIndex = Number.isInteger(p.keyIndex) && p.keyIndex >= 0 && p.keyIndex < rows.length ? p.keyIndex : 0;
+  const keyRing = rows.map((r, i) => {
+    const value = i === keyIndex && typeof p.key === "string" ? str(p.key) : str(r?.value);
+    const row = { value, note: str(r?.note) };
+    if (value && value === r?.value && r.ref?.id && typeof r.ref.key === "string") row.ref = { key: r.ref.key, id: r.ref.id };
+    if (i === keyIndex && value && p.stRef?.id && !p.stMissing && p.syncedHash === hashKey(value)) {
+      row.ref = { key: p.stRef.key, id: p.stRef.id };
+    }
+    return row;
+  });
+  return { keyRing, keyIndex, key: keyRing[keyIndex].value };
+}
 function createProfile(p = {}) {
   const now = Date.now();
   return {
     id: str(p.id) || uid(),
     name: str(p.name) || guessName(p.url),
     url: str(p.url),
-    key: str(p.key),
+    ...normalizeKeys(p),
+    apiMode: p.apiMode === "tc" ? "tc" : "cc",
+    apiSource: str(p.apiSource),
     // masked value shown by SillyTavern when the raw key cannot be read
     keyHint: str(p.keyHint),
     importRefs: stringRefs(p.importRefs),
@@ -103,6 +125,7 @@ function createProfile(p = {}) {
     // name was derived (host / extension id), so a real name found later may replace it
     nameAuto: p.nameAuto === void 0 ? looksDerivedName(p) : !!p.nameAuto,
     syncTarget: str(p.syncTarget),
+    proxyProtocol: !p.syncTarget && ["makersuite", "openai"].includes(p.proxyProtocol) ? p.proxyProtocol : "",
     syncedHash: str(p.syncedHash),
     // places in other extensions' settings that hold this key
     extRefs: Array.isArray(p.extRefs) ? p.extRefs.map(normExtRef).filter(Boolean) : [],
@@ -244,7 +267,7 @@ function searchProfiles(profiles, query2) {
   if (!words.length) return [...profiles];
   return profiles.filter((p) => {
     const aliases2 = sourceNames(p).map(([, name]) => name).join(" ");
-    const hay = `${p.name} ${aliases2} ${p.url} ${p.model} ${p.tags.join(" ")} ${p.note}`.toLowerCase();
+    const hay = `${p.name} ${aliases2} ${p.url} ${p.model} ${p.tags.join(" ")} ${p.note} ${(p.keyRing || []).map((k) => k.note).join(" ")}`.toLowerCase();
     return words.every((w) => hay.includes(w));
   });
 }
@@ -459,7 +482,7 @@ var store = {
   },
   upsert(data) {
     const existing = data.id ? this.get(data.id) : null;
-    const changed = existing && (["url", "key", "stMissing"].some((k) => k in data && data[k] !== existing[k]) || "stRef" in data && JSON.stringify(data.stRef) !== JSON.stringify(existing.stRef));
+    const changed = existing && (["url", "key", "syncTarget", "apiMode", "apiSource", "proxyProtocol", "stMissing"].some((k) => k in data && data[k] !== existing[k]) || "stRef" in data && JSON.stringify(data.stRef) !== JSON.stringify(existing.stRef));
     const reset = changed ? { health: null, models: [], modelsAt: 0 } : {};
     if (existing?.key && "key" in data && data.key && data.key !== existing.key) {
       const old = hashKey(existing.key);
@@ -919,6 +942,126 @@ function setFieldValue(el, value) {
 // src/extension-path.js
 var extensionRoot = new URL("./", import.meta.url);
 
+// src/model-targets.js
+var PREFIX = "tt-model:";
+var text = (value) => typeof value === "string" ? value.trim() : "";
+var PROXY_APIS = /* @__PURE__ */ new Set(["openai", "claude", "makersuite", "vertexai", "deepseek", "moonshot", "zai", "xai"]);
+var aliases = /* @__PURE__ */ new Map([
+  ["google", "makersuite"],
+  ["gemini", "makersuite"],
+  ["vertex-ai", "vertexai"],
+  ["vertex ai", "vertexai"],
+  ["z.ai", "zai"],
+  ["glm", "zai"]
+]);
+function targetSource(target2) {
+  const api = text(target2.api).toLowerCase();
+  return aliases.get(api) || api;
+}
+function modelTargets(settings) {
+  const list = settings?.connectionManager?.modelTargets;
+  return Array.isArray(list) ? list : [];
+}
+var isModelProfile = (p) => p.importRefs?.some((ref) => ref.startsWith(PREFIX));
+function savedTarget(settings, p) {
+  if (!isModelProfile(p)) return null;
+  return modelTargets(settings).find((t) => t?.kind === "tauritavern.modelTarget" && p.importRefs.includes(PREFIX + t.id));
+}
+function modelUsesSecret(settings, key, id) {
+  return modelTargets(settings).some((t) => t?.secretRef?.key === key && t.secretRef.id === id);
+}
+function httpUrl(value) {
+  const url = text(value);
+  if (!/^https?:\/\/\S+$/i.test(url)) return "";
+  try {
+    const parsed = new URL(url);
+    return parsed.hostname && !parsed.username && !parsed.password ? url : "";
+  } catch {
+    return "";
+  }
+}
+function scanModelTargets(targets, secrets, proxies, canView, readFailed) {
+  const bySecret = new Map(secrets.map((s) => [JSON.stringify([s.key, s.id]), s]));
+  const byName2 = new Map(proxies.map((p) => [p.name, p]));
+  const rows = /* @__PURE__ */ new Map();
+  for (const t of targets) {
+    if (t?.kind !== "tauritavern.modelTarget" || !text(t.id) || !text(t.model)) continue;
+    const ref = PREFIX + text(t.id);
+    if (rows.has(ref)) continue;
+    const name = text(t.name) || text(t.model);
+    const api = targetSource(t);
+    const item = {
+      ref,
+      source: "仅保存模型",
+      name,
+      realName: name,
+      model: text(t.model),
+      provider: api,
+      apiMode: t.mode,
+      apiSource: api,
+      url: "",
+      key: "",
+      keyHint: "",
+      stRef: null,
+      proxyRef: null,
+      extRefs: []
+    };
+    rows.set(ref, item);
+    if (!api || !["cc", "tc"].includes(t.mode) || t.schemaVersion != null && t.schemaVersion !== 1) {
+      item.blocked = "格式不支持";
+      continue;
+    }
+    const preset = t.mode === "cc" && PROXY_APIS.has(api) && text(t.proxy);
+    if (preset && preset !== "None") {
+      const pr = byName2.get(preset);
+      if (!pr || !httpUrl(pr.url)) {
+        item.blocked = "代理不可用";
+        continue;
+      }
+      item.url = pr.url;
+      item.key = pr.password || "";
+      item.proxyRef = { name: pr.name, hash: proxyHash(pr.url, pr.password) };
+      continue;
+    }
+    const savedUrl = httpUrl(t["api-url"]);
+    const key = text(t.secretRef?.key);
+    const id = text(t.secretRef?.id);
+    const secret = key && id && bySecret.get(JSON.stringify([key, id]));
+    const custom = api === "custom" || api.startsWith("custom_");
+    if (secret) item.secretSource = key + ":" + id;
+    item.url = savedUrl || (secret && key !== "api_key_custom" ? httpUrl(secret.url) : "");
+    if (!t.secretRef && savedUrl) {
+      item.urlOnly = true;
+    } else if (!secret) {
+      item.blocked = !t.secretRef ? "未关联密钥" : readFailed ? "密钥读取失败" : "未找到密钥";
+    } else if (custom !== (key === "api_key_custom")) {
+      item.blocked = "密钥来源不符";
+    } else if (custom && !savedUrl) {
+      item.blocked = "缺少有效地址";
+    } else {
+      item.stRef = { key, id };
+      item.label = secret.label;
+      const masked = secret.value.includes("*");
+      item.key = canView && !masked ? secret.value : "";
+      item.keyHint = masked ? secret.value : maskKey(secret.value);
+    }
+  }
+  return [...rows.values()];
+}
+function findModelProfile(profiles, item) {
+  return profiles.find((p) => {
+    const own = p.importRefs.includes(item.ref);
+    if (!own && isModelProfile(p)) return false;
+    const legacy = !own && p.nameAuto && item.stRef && !p.proxyRef && !p.stMissing;
+    if (p.model !== item.model && !(legacy && !p.model)) return false;
+    if (!own && !legacy && p.name !== item.name) return false;
+    if (urlIdentity(p.url) !== urlIdentity(item.url)) return false;
+    if (item.stRef) return p.stRef?.key === item.stRef.key && p.stRef.id === item.stRef.id;
+    if (item.proxyRef) return p.proxyRef?.name === item.proxyRef.name;
+    return !p.key && !p.stRef && !p.proxyRef && (p.importRefs.includes(item.ref) || p.name === item.name);
+  });
+}
+
 // src/st.js
 var ctx2 = null;
 var modPromise = null;
@@ -1020,6 +1163,41 @@ var st = {
     if (key === "api_key_custom") return ctx2.chatCompletionSettings?.custom_url || "";
     return PROVIDERS[key]?.[1] || "";
   },
+  // A proxy preset owns a URL and password, not a protocol. Never borrow the
+  // current chat source for another preset (especially during "test all").
+  localProxyInfo(p) {
+    if (p.syncTarget || p.apiMode === "tc") return {};
+    const name = !p.proxyMissing && p.proxyRef?.name;
+    const profiles = ctx2?.extensionSettings?.connectionManager?.profiles;
+    const matches = name && name !== "None" && Array.isArray(profiles) ? profiles.filter((c) => c?.mode === "cc" && c.proxy === name) : [];
+    const sources = new Set(matches.map(targetSource));
+    const source = p.apiSource || this.localProxyRoot(p.url) && p.proxyProtocol || (sources.size === 1 ? [...sources][0] : "");
+    if (!PROXY_SOURCES.has(source)) return {};
+    const models = new Set(matches.filter((c) => targetSource(c) === source).map((c) => String(c.model || "").trim()));
+    const connectionName = matches.length === 1 && targetSource(matches[0]) === source ? String(matches[0].name || "") : "";
+    return { source, model: models.size === 1 ? [...models][0] : "", connectionName };
+  },
+  localGoogleProxy(p) {
+    return this.localProxyInfo(p).source === "makersuite";
+  },
+  localProxyRoot(url) {
+    return /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?\/*$/i.test(url || "");
+  },
+  proxyTargetError(p) {
+    if (!p.syncTarget && p.apiSource && p.apiMode !== "tc" && !PROXY_SOURCES.has(p.apiSource)) {
+      return "这个来源不支持反向代理，请检查连接方式。";
+    }
+    if (!p.syncTarget && p.apiSource === "makersuite" && !/^https?:\/\/[^/?#]+(?:\/[^?#]*)?$/i.test(p.url)) {
+      return "请填写 Google AI Studio 反向代理地址。";
+    }
+    if (p.syncTarget === "api_key_makersuite" && this.localProxyRoot(p.url)) {
+      return "本地 Google 代理请选择 Google AI Studio 反向代理，代理密码不能写入官方密钥栏。";
+    }
+    if (!p.syncTarget && !p.apiSource && p.proxyProtocol === "makersuite" && !this.localProxyRoot(p.url)) {
+      return "本机 Google 反代请填写本机根地址，例如 http://127.0.0.1:8080。其他地址请选普通反向代理预设。";
+    }
+    return "";
+  },
   /** Picks the ST secret slot a URL most likely belongs to. */
   suggestTarget(url) {
     const host = hostOf(url);
@@ -1099,11 +1277,11 @@ var st = {
    * written again. ST's writeSecret always appends, and every append is one more row in its key list.
    * Only exact matches count: with keys hidden (no allowKeysExposure) nothing can be compared safely.
    */
-  async findSame(key, value) {
+  async findSame(key, value, knownId2 = null) {
     if (!value) return null;
     const state2 = await this.state().catch(() => null);
     const list = Array.isArray(state2?.[key]) ? state2[key] : [];
-    return list.find((s) => s.value && !s.value.includes("*") && s.value === value) || null;
+    return list.find((s) => knownId2 && s.id === knownId2 && (!s.value || s.value.includes("*") || s.value === value)) || list.find((s) => s.value && !s.value.includes("*") && s.value === value) || null;
   },
   /**
    * Groups of identical values per secret slot. Keeps the active one (or the first) of each group.
@@ -1247,7 +1425,7 @@ var st = {
    * success but the chat kept going to the previous relay.
    * @returns {string} what had to change, '' when nothing did
    */
-  useSlot(slot) {
+  useSlot(slot, { keepProxy = false } = {}) {
     const source = SLOT_SOURCE[slot];
     const selector = document.getElementById("chat_completion_source");
     if (!source || !selector || ![...selector.options].some((option) => option.value === source)) return "";
@@ -1263,10 +1441,10 @@ var st = {
     };
     const changed = [];
     if (currentMainApi() !== "openai" && pick2("main_api", "openai")) changed.push("切到聊天补全");
-    if (pick2("chat_completion_source", source)) changed.push("切换聊天补全来源");
-    if (s?.reverse_proxy && PROXY_SOURCES.has(source) && pick2("openai_proxy_preset", "None")) {
+    if (s?.reverse_proxy && (!keepProxy || s.chat_completion_source !== source) && pick2("openai_proxy_preset", "None")) {
       changed.push("关闭反向代理预设");
     }
+    if (pick2("chat_completion_source", source)) changed.push("切换聊天补全来源");
     return changed.join("、");
   },
   /**
@@ -1410,205 +1588,6 @@ var proxy = {
   }
 };
 
-// src/capture.js
-var PAGE_SIZE = 20;
-var pending = /* @__PURE__ */ new Map();
-var dismissed = /* @__PURE__ */ new Set();
-var saveSelection;
-var layer;
-var returnFocus;
-var opening;
-var saving = false;
-var page = 0;
-var captureEnabled = () => store.options.capture && !store.options.autoImport;
-function initCapture(save2) {
-  saveSelection = save2;
-  store.onChange(() => {
-    if (!captureEnabled() && !saving) clearDialog();
-  });
-}
-function offerCaptures(items) {
-  if (!captureEnabled() || !items.length) return;
-  const single = !pending.size && items.length === 1;
-  for (const it of items) {
-    const id = it.key ? "pair:" + JSON.stringify([it.key, urlIdentity(it.url)]) : it.ref;
-    if (dismissed.has(hashKey(id))) continue;
-    let group = pending.get(id);
-    if (!group) {
-      group = { items: [], checked: single };
-      pending.set(id, group);
-    }
-    if (!group.items.some((other2) => other2.ref === it.ref)) group.items.push(it);
-  }
-  if (!pending.size) return;
-  if (layer) render();
-  else if (!opening) opening = setTimeout(openDialog, 0);
-}
-function clearDialog() {
-  clearTimeout(opening);
-  opening = null;
-  pending.clear();
-  page = 0;
-  if (!layer) return;
-  if (layer.open) layer.close?.();
-  layer.remove();
-  layer = null;
-  window.removeEventListener("resize", positionFallback);
-  window.visualViewport?.removeEventListener("resize", positionFallback);
-  window.visualViewport?.removeEventListener("scroll", positionFallback);
-  if (returnFocus?.isConnected) returnFocus.focus({ preventScroll: true });
-  returnFocus = null;
-}
-function dismiss() {
-  if (saving) return;
-  for (const id of pending.keys()) dismissed.add(hashKey(id));
-  clearDialog();
-}
-function openDialog() {
-  opening = null;
-  if (!pending.size || !captureEnabled()) return clearDialog();
-  returnFocus = document.activeElement;
-  layer = document.createElement("dialog");
-  layer.className = "avm-root avm-capture-layer";
-  layer.setAttribute("aria-labelledby", "avm-capture-title");
-  layer.setAttribute("aria-modal", "true");
-  layer.innerHTML = `
-        <section class="avm-capture-card">
-            <header><span class="avm-capture-mark" aria-hidden="true"><i class="fa-solid fa-key"></i></span>
-                <div><small>通用钥匙API管理器</small><h2 id="avm-capture-title" tabindex="-1">发现新密钥</h2></div></header>
-            <p data-caption></p>
-            <div class="avm-capture-list"></div>
-            <nav class="avm-pages" aria-label="新配置翻页" hidden>
-                <button type="button" class="avm-btn" data-step="-1">上一页</button><span></span>
-                <button type="button" class="avm-btn" data-step="1">下一页</button></nav>
-            <p data-status role="status" hidden></p>
-            <footer><button type="button" class="avm-btn" data-cancel>取消</button>
-                <button type="button" class="avm-btn is-primary" data-add>新增</button></footer>
-        </section>`;
-  layer.addEventListener("change", (e) => {
-    const input = e.target;
-    if (saving || !input.matches("[data-pick]")) return;
-    [...pending.values()][Number(input.dataset.pick)].checked = input.checked;
-    updateAdd();
-  });
-  layer.addEventListener("click", (e) => {
-    const button = e.target.closest("button");
-    if (!button || saving) return;
-    if (button.hasAttribute("data-cancel")) dismiss();
-    else if (button.hasAttribute("data-add")) confirmSelection();
-    else if (button.dataset.step) {
-      page += Number(button.dataset.step);
-      render();
-      layer.querySelector(".avm-capture-list").scrollTop = 0;
-    }
-  });
-  layer.addEventListener("cancel", (e) => {
-    e.preventDefault();
-    dismiss();
-  });
-  layer.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") {
-      e.preventDefault();
-      e.stopPropagation();
-      dismiss();
-    } else if (e.key === "Tab" && layer.classList.contains("is-fallback")) {
-      const nodes = [...layer.querySelectorAll("button:enabled,input:enabled")].filter((n) => n.getClientRects().length);
-      const first = nodes[0], last = nodes[nodes.length - 1];
-      if (e.shiftKey && (document.activeElement === first || document.activeElement.tagName === "H2")) {
-        e.preventDefault();
-        last?.focus();
-      } else if (!e.shiftKey && document.activeElement === last) {
-        e.preventDefault();
-        first?.focus();
-      }
-    }
-  });
-  document.body.append(layer);
-  render();
-  try {
-    layer.showModal();
-  } catch {
-    const host = [...document.querySelectorAll("dialog[open]")].filter((d) => d !== layer).pop() || document.body;
-    host.append(layer);
-    layer.setAttribute("open", "");
-    layer.setAttribute("role", "dialog");
-    layer.classList.add("is-fallback");
-    positionFallback();
-    window.addEventListener("resize", positionFallback);
-    window.visualViewport?.addEventListener("resize", positionFallback);
-    window.visualViewport?.addEventListener("scroll", positionFallback);
-  }
-  layer.querySelector("h2").focus({ preventScroll: true });
-}
-function positionFallback() {
-  if (!layer?.classList.contains("is-fallback")) return;
-  const v = window.visualViewport;
-  Object.assign(layer.style, { top: "0", left: "0", width: (v?.width || innerWidth) + "px", height: (v?.height || innerHeight) + "px" });
-  const rect = layer.getBoundingClientRect();
-  layer.style.left = (v?.offsetLeft || 0) - rect.left + "px";
-  layer.style.top = (v?.offsetTop || 0) - rect.top + "px";
-}
-function updateAdd() {
-  const count = [...pending.values()].filter((g) => g.checked).length;
-  const button = layer.querySelector("[data-add]");
-  button.textContent = saving ? "保存中…" : pending.size === 1 ? "新增" : `新增（${count}）`;
-  button.disabled = saving || !count;
-}
-function render() {
-  const groups = [...pending.values()];
-  const many = groups.length > 1;
-  if (!many && !saving) groups[0].checked = true;
-  layer.querySelector("[data-caption]").textContent = many ? `发现 ${groups.length} 项新配置，请勾选要加入管理器的项。` : "要将这项配置加入管理器吗？";
-  const offset = page * PAGE_SIZE;
-  layer.querySelector(".avm-capture-list").innerHTML = groups.slice(offset, offset + PAGE_SIZE).map((group, i) => {
-    const it = group.items.find((x) => x.ref) || group.items[0];
-    const secret = it.key || it.keyHint || "";
-    const tail = secret ? "••••" + (secret.length > 6 ? secret.slice(-3) : "") : "";
-    const name = it.name && it.name !== secret ? it.name : "API 配置";
-    const secretId = many && it.stRef && !it.key ? "ID " + it.stRef.id : "";
-    const source = [it.source, hostOf(it.url), tail, secretId].filter(Boolean).join(" · ");
-    const check = many ? `<input type="checkbox" data-pick="${i + offset}" ${group.checked ? "checked" : ""} ${saving ? "disabled" : ""}>` : "";
-    return `<label>${check}<span><b>${esc(name)}</b><small>${esc(source)}</small></span></label>`;
-  }).join("");
-  const pages = Math.ceil(groups.length / PAGE_SIZE);
-  const nav = layer.querySelector("nav");
-  nav.hidden = pages <= 1;
-  nav.querySelector("span").textContent = `${page + 1} / ${pages}`;
-  nav.firstElementChild.disabled = saving || page === 0;
-  nav.lastElementChild.disabled = saving || page + 1 >= pages;
-  layer.querySelector("[data-cancel]").disabled = saving;
-  updateAdd();
-}
-async function confirmSelection() {
-  if (saving || !captureEnabled()) return;
-  const entries = [...pending];
-  const selected2 = entries.filter(([, g]) => g.checked).map(([, g]) => g.items.slice());
-  if (!selected2.length) return;
-  saving = true;
-  render();
-  const status = layer.querySelector("[data-status]");
-  status.hidden = true;
-  try {
-    const added = await saveSelection(selected2);
-    for (const [id] of entries) {
-      dismissed.add(hashKey(id));
-      pending.delete(id);
-    }
-    if (!added) toastr.info("所选配置已保存或来源已变更。", "通用钥匙API管理器");
-  } catch (err) {
-    console.warn("[API Vault] capture save failed", err);
-    status.textContent = "暂时无法读取配置，可以重试或取消。";
-    status.hidden = false;
-  } finally {
-    saving = false;
-    if (!pending.size || !captureEnabled()) clearDialog();
-    else {
-      page = 0;
-      render();
-    }
-  }
-}
-
 // src/scan.js
 var isPlain = (v) => v && typeof v === "object" && !Array.isArray(v);
 var looksUrl = (v) => /^https?:\/\/\S+$/i.test(v.trim());
@@ -1738,128 +1717,234 @@ function writeAt(root2, segs, prop, value) {
   return true;
 }
 
-// src/model-targets.js
-var PREFIX = "tt-model:";
-var text = (value) => typeof value === "string" ? value.trim() : "";
-var PROXY_APIS = /* @__PURE__ */ new Set(["openai", "claude", "makersuite", "vertexai", "deepseek", "moonshot", "zai", "xai"]);
-var aliases = /* @__PURE__ */ new Map([
-  ["google", "makersuite"],
-  ["gemini", "makersuite"],
-  ["vertex-ai", "vertexai"],
-  ["vertex ai", "vertexai"],
-  ["z.ai", "zai"],
-  ["glm", "zai"]
-]);
-function targetSource(target2) {
-  const api = text(target2.api).toLowerCase();
-  return aliases.get(api) || api;
+// src/bound-sync.js
+var ctx4 = null;
+var pending = /* @__PURE__ */ new Map();
+var listed = /* @__PURE__ */ new Map();
+var syncing = /* @__PURE__ */ new Set();
+var TTL = 15 * 60 * 1e3;
+function initBoundSync(context) {
+  ctx4 = context;
+  pending.clear();
+  listed.clear();
+  syncing.clear();
 }
-function modelTargets(settings) {
-  const list = settings?.connectionManager?.modelTargets;
-  return Array.isArray(list) ? list : [];
-}
-var isModelProfile = (p) => p.importRefs?.some((ref) => ref.startsWith(PREFIX));
-function savedTarget(settings, p) {
-  if (!isModelProfile(p)) return null;
-  return modelTargets(settings).find((t) => t?.kind === "tauritavern.modelTarget" && p.importRefs.includes(PREFIX + t.id));
-}
-function modelUsesSecret(settings, key, id) {
-  return modelTargets(settings).some((t) => t?.secretRef?.key === key && t.secretRef.id === id);
-}
-function httpUrl(value) {
-  const url = text(value);
-  if (!/^https?:\/\/\S+$/i.test(url)) return "";
-  try {
-    const parsed = new URL(url);
-    return parsed.hostname && !parsed.username && !parsed.password ? url : "";
-  } catch {
-    return "";
+function notifyBoundSyncTargets(refs) {
+  if (!ctx4 || !refs.some((r) => r.segs[0] === "baibai_api_channels" && r.segs[1] === "channels")) return false;
+  const shared = ctx4.extensionSettings.baibai_api_channels;
+  if (!shared || shared.schemaVersion !== 1 || !Array.isArray(shared.channels)) return false;
+  shared.revision = (Number.isSafeInteger(shared.revision) && shared.revision >= 0 ? shared.revision : 0) + 1;
+  if (typeof window !== "undefined" && typeof CustomEvent !== "undefined") {
+    window.dispatchEvent(new CustomEvent("st-baibai-api-channels:changed", {
+      detail: { revision: shared.revision, source: "st-api-vault" }
+    }));
   }
+  return true;
 }
-function scanModelTargets(targets, secrets, proxies, canView, readFailed) {
-  const bySecret = new Map(secrets.map((s) => [JSON.stringify([s.key, s.id]), s]));
-  const byName2 = new Map(proxies.map((p) => [p.name, p]));
-  const rows = /* @__PURE__ */ new Map();
-  for (const t of targets) {
-    if (t?.kind !== "tauritavern.modelTarget" || !text(t.id) || !text(t.model)) continue;
-    const ref = PREFIX + text(t.id);
-    if (rows.has(ref)) continue;
-    const name = text(t.name) || text(t.model);
-    const api = targetSource(t);
-    const item = {
-      ref,
-      source: "仅保存模型",
-      name,
-      realName: name,
-      model: text(t.model),
-      provider: api,
-      url: "",
-      key: "",
-      keyHint: "",
-      stRef: null,
-      proxyRef: null,
-      extRefs: []
-    };
-    rows.set(ref, item);
-    if (!api || !["cc", "tc"].includes(t.mode) || t.schemaVersion != null && t.schemaVersion !== 1) {
-      item.blocked = "格式不支持";
-      continue;
-    }
-    const preset = t.mode === "cc" && PROXY_APIS.has(api) && text(t.proxy);
-    if (preset && preset !== "None") {
-      const pr = byName2.get(preset);
-      if (!pr || !httpUrl(pr.url)) {
-        item.blocked = "代理不可用";
-        continue;
-      }
-      item.url = pr.url;
-      item.key = pr.password || "";
-      item.proxyRef = { name: pr.name, hash: proxyHash(pr.url, pr.password) };
-      continue;
-    }
-    const savedUrl = httpUrl(t["api-url"]);
-    const key = text(t.secretRef?.key);
-    const id = text(t.secretRef?.id);
-    const secret = key && id && bySecret.get(JSON.stringify([key, id]));
-    const custom = api === "custom" || api.startsWith("custom_");
-    if (secret) item.secretSource = key + ":" + id;
-    item.url = savedUrl || (secret && key !== "api_key_custom" ? httpUrl(secret.url) : "");
-    if (!t.secretRef && savedUrl) {
-      item.urlOnly = true;
-    } else if (!secret) {
-      item.blocked = !t.secretRef ? "未关联密钥" : readFailed ? "密钥读取失败" : "未找到密钥";
-    } else if (custom !== (key === "api_key_custom")) {
-      item.blocked = "密钥来源不符";
-    } else if (custom && !savedUrl) {
-      item.blocked = "缺少有效地址";
-    } else {
-      item.stRef = { key, id };
-      item.label = secret.label;
-      const masked = secret.value.includes("*");
-      item.key = canView && !masked ? secret.value : "";
-      item.keyHint = masked ? secret.value : maskKey(secret.value);
-    }
-  }
-  return [...rows.values()];
-}
-function findModelProfile(profiles, item) {
-  return profiles.find((p) => {
-    const own = p.importRefs.includes(item.ref);
-    if (!own && isModelProfile(p)) return false;
-    const legacy = !own && p.nameAuto && item.stRef && !p.proxyRef && !p.stMissing;
-    if (p.model !== item.model && !(legacy && !p.model)) return false;
-    if (!own && !legacy && p.name !== item.name) return false;
-    if (urlIdentity(p.url) !== urlIdentity(item.url)) return false;
-    if (item.stRef) return p.stRef?.key === item.stRef.key && p.stRef.id === item.stRef.id;
-    if (item.proxyRef) return p.proxyRef?.name === item.proxyRef.name;
-    return !p.key && !p.stRef && !p.proxyRef && (p.importRefs.includes(item.ref) || p.name === item.name);
+
+// src/capture.js
+var PAGE_SIZE = 20;
+var pending2 = /* @__PURE__ */ new Map();
+var dismissed = /* @__PURE__ */ new Set();
+var saveSelection;
+var layer;
+var returnFocus;
+var opening;
+var saving = false;
+var page = 0;
+var captureEnabled = () => store.options.capture && !store.options.autoImport;
+function initCapture(save2) {
+  saveSelection = save2;
+  store.onChange(() => {
+    if (!captureEnabled() && !saving) clearDialog();
   });
+}
+function offerCaptures(items) {
+  if (!captureEnabled() || !items.length) return;
+  const single = !pending2.size && items.length === 1;
+  for (const it of items) {
+    const id = it.key ? "pair:" + JSON.stringify([it.key, urlIdentity(it.url)]) : it.ref;
+    if (dismissed.has(hashKey(id))) continue;
+    let group = pending2.get(id);
+    if (!group) {
+      group = { items: [], checked: single };
+      pending2.set(id, group);
+    }
+    if (!group.items.some((other2) => other2.ref === it.ref)) group.items.push(it);
+  }
+  if (!pending2.size) return;
+  if (layer) render();
+  else if (!opening) opening = setTimeout(openDialog, 0);
+}
+function clearDialog() {
+  clearTimeout(opening);
+  opening = null;
+  pending2.clear();
+  page = 0;
+  if (!layer) return;
+  if (layer.open) layer.close?.();
+  layer.remove();
+  layer = null;
+  window.removeEventListener("resize", positionFallback);
+  window.visualViewport?.removeEventListener("resize", positionFallback);
+  window.visualViewport?.removeEventListener("scroll", positionFallback);
+  if (returnFocus?.isConnected) returnFocus.focus({ preventScroll: true });
+  returnFocus = null;
+}
+function dismiss() {
+  if (saving) return;
+  for (const id of pending2.keys()) dismissed.add(hashKey(id));
+  clearDialog();
+}
+function openDialog() {
+  opening = null;
+  if (!pending2.size || !captureEnabled()) return clearDialog();
+  returnFocus = document.activeElement;
+  layer = document.createElement("dialog");
+  layer.className = "avm-root avm-capture-layer";
+  layer.setAttribute("aria-labelledby", "avm-capture-title");
+  layer.setAttribute("aria-modal", "true");
+  layer.innerHTML = `
+        <section class="avm-capture-card">
+            <header><span class="avm-capture-mark" aria-hidden="true"><i class="fa-solid fa-key"></i></span>
+                <div><small>通用钥匙API管理器</small><h2 id="avm-capture-title" tabindex="-1">发现新密钥</h2></div></header>
+            <p data-caption></p>
+            <div class="avm-capture-list"></div>
+            <nav class="avm-pages" aria-label="新配置翻页" hidden>
+                <button type="button" class="avm-btn" data-step="-1">上一页</button><span></span>
+                <button type="button" class="avm-btn" data-step="1">下一页</button></nav>
+            <p data-status role="status" hidden></p>
+            <footer><button type="button" class="avm-btn" data-cancel>取消</button>
+                <button type="button" class="avm-btn is-primary" data-add>新增</button></footer>
+        </section>`;
+  layer.addEventListener("change", (e) => {
+    const input = e.target;
+    if (saving || !input.matches("[data-pick]")) return;
+    [...pending2.values()][Number(input.dataset.pick)].checked = input.checked;
+    updateAdd();
+  });
+  layer.addEventListener("click", (e) => {
+    const button = e.target.closest("button");
+    if (!button || saving) return;
+    if (button.hasAttribute("data-cancel")) dismiss();
+    else if (button.hasAttribute("data-add")) confirmSelection();
+    else if (button.dataset.step) {
+      page += Number(button.dataset.step);
+      render();
+      layer.querySelector(".avm-capture-list").scrollTop = 0;
+    }
+  });
+  layer.addEventListener("cancel", (e) => {
+    e.preventDefault();
+    dismiss();
+  });
+  layer.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      dismiss();
+    } else if (e.key === "Tab" && layer.classList.contains("is-fallback")) {
+      const nodes = [...layer.querySelectorAll("button:enabled,input:enabled")].filter((n) => n.getClientRects().length);
+      const first = nodes[0], last = nodes[nodes.length - 1];
+      if (e.shiftKey && (document.activeElement === first || document.activeElement.tagName === "H2")) {
+        e.preventDefault();
+        last?.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first?.focus();
+      }
+    }
+  });
+  document.body.append(layer);
+  render();
+  try {
+    layer.showModal();
+  } catch {
+    const host = [...document.querySelectorAll("dialog[open]")].filter((d) => d !== layer).pop() || document.body;
+    host.append(layer);
+    layer.setAttribute("open", "");
+    layer.setAttribute("role", "dialog");
+    layer.classList.add("is-fallback");
+    positionFallback();
+    window.addEventListener("resize", positionFallback);
+    window.visualViewport?.addEventListener("resize", positionFallback);
+    window.visualViewport?.addEventListener("scroll", positionFallback);
+  }
+  layer.querySelector("h2").focus({ preventScroll: true });
+}
+function positionFallback() {
+  if (!layer?.classList.contains("is-fallback")) return;
+  const v = window.visualViewport;
+  Object.assign(layer.style, { top: "0", left: "0", width: (v?.width || innerWidth) + "px", height: (v?.height || innerHeight) + "px" });
+  const rect = layer.getBoundingClientRect();
+  layer.style.left = (v?.offsetLeft || 0) - rect.left + "px";
+  layer.style.top = (v?.offsetTop || 0) - rect.top + "px";
+}
+function updateAdd() {
+  const count = [...pending2.values()].filter((g) => g.checked).length;
+  const button = layer.querySelector("[data-add]");
+  button.textContent = saving ? "保存中…" : pending2.size === 1 ? "新增" : `新增（${count}）`;
+  button.disabled = saving || !count;
+}
+function render() {
+  const groups = [...pending2.values()];
+  const many = groups.length > 1;
+  if (!many && !saving) groups[0].checked = true;
+  layer.querySelector("[data-caption]").textContent = many ? `发现 ${groups.length} 项新配置，请勾选要加入管理器的项。` : "要将这项配置加入管理器吗？";
+  const offset = page * PAGE_SIZE;
+  layer.querySelector(".avm-capture-list").innerHTML = groups.slice(offset, offset + PAGE_SIZE).map((group, i) => {
+    const it = group.items.find((x) => x.ref) || group.items[0];
+    const secret = it.key || it.keyHint || "";
+    const tail = secret ? "••••" + (secret.length > 6 ? secret.slice(-3) : "") : "";
+    const name = it.name && it.name !== secret ? it.name : "API 配置";
+    const secretId = many && it.stRef && !it.key ? "ID " + it.stRef.id : "";
+    const source = [it.source, hostOf(it.url), tail, secretId].filter(Boolean).join(" · ");
+    const check = many ? `<input type="checkbox" data-pick="${i + offset}" ${group.checked ? "checked" : ""} ${saving ? "disabled" : ""}>` : "";
+    return `<label>${check}<span><b>${esc(name)}</b><small>${esc(source)}</small></span></label>`;
+  }).join("");
+  const pages = Math.ceil(groups.length / PAGE_SIZE);
+  const nav = layer.querySelector("nav");
+  nav.hidden = pages <= 1;
+  nav.querySelector("span").textContent = `${page + 1} / ${pages}`;
+  nav.firstElementChild.disabled = saving || page === 0;
+  nav.lastElementChild.disabled = saving || page + 1 >= pages;
+  layer.querySelector("[data-cancel]").disabled = saving;
+  updateAdd();
+}
+async function confirmSelection() {
+  if (saving || !captureEnabled()) return;
+  const entries = [...pending2];
+  const selected2 = entries.filter(([, g]) => g.checked).map(([, g]) => g.items.slice());
+  if (!selected2.length) return;
+  saving = true;
+  render();
+  const status = layer.querySelector("[data-status]");
+  status.hidden = true;
+  try {
+    const added = await saveSelection(selected2);
+    for (const [id] of entries) {
+      dismissed.add(hashKey(id));
+      pending2.delete(id);
+    }
+    if (!added) toastr.info("所选配置已保存或来源已变更。", "通用钥匙API管理器");
+  } catch (err) {
+    console.warn("[API Vault] capture save failed", err);
+    status.textContent = "暂时无法读取配置，可以重试或取消。";
+    status.hidden = false;
+  } finally {
+    saving = false;
+    if (!pending2.size || !captureEnabled()) clearDialog();
+    else {
+      page = 0;
+      render();
+    }
+  }
 }
 
 // src/sync.js
 var ST_SOURCE = "酒馆";
 var PROXY_SOURCE = "反向代理";
-var ctx4 = null;
+var ctx5 = null;
 var busyUntil = 0;
 var syncTimer = null;
 var pendingSync = null;
@@ -1869,7 +1954,8 @@ var activeRefs = /* @__PURE__ */ new Set();
 var activeProxy = "";
 var proxyInUse = false;
 function initSync(context) {
-  ctx4 = context;
+  ctx5 = context;
+  initBoundSync(context);
 }
 var observed = /* @__PURE__ */ new Set();
 var secretsPrimed = false;
@@ -1889,7 +1975,7 @@ function selectSources({ state: state2, presets, extensions }, include) {
   };
 }
 function primeCapture() {
-  const extensions = scanExtensionSettings(ctx4.extensionSettings);
+  const extensions = scanExtensionSettings(ctx5.extensionSettings);
   captureReady = Promise.all([st.initialState().catch(() => null), proxy.list().catch(() => null)]).then(([state2, list]) => {
     selectSources({ state: state2, presets: { list }, extensions }, (ref) => {
       observed.add(ref);
@@ -1924,7 +2010,7 @@ async function saveCaptured(groups) {
       saved.some((it) => it.stRef) ? st.state() : null,
       saved.some((it) => it.proxyRef) ? proxy.list() : []
     ]);
-    const extensions = saved.some((it) => it.extRefs.length) ? scanExtensionSettings(ctx4.extensionSettings) : [];
+    const extensions = saved.some((it) => it.extRefs.length) ? scanExtensionSettings(ctx5.extensionSettings) : [];
     const sources = selectSources({ state: state2, presets: { list }, extensions }, (ref) => selectedRefs.has(ref));
     const { items } = await collectCandidates({ ...sources, includeModels: false });
     if (!captureEnabled()) return 0;
@@ -1950,12 +2036,16 @@ function requireLiveProfile(p, sourceRef) {
   }
   throw new Error("此配置已移除，已停止同步");
 }
-function isActiveInST(p) {
-  if (isModelProfile(p)) {
-    if (p.model && st.currentModel() !== p.model) return false;
-    if (p.stRef?.key === "api_key_custom" && !sameUrl(p.url, ctx4.chatCompletionSettings?.custom_url)) return false;
+function isActiveInST(p, { checkModel = true } = {}) {
+  const { source } = st.localProxyInfo(p);
+  if (source && source !== ctx5.chatCompletionSettings?.chat_completion_source) return false;
+  if (isModelProfile(p) || p.apiSource) {
+    if (checkModel && p.model && st.currentModel() !== p.model) return false;
+    if (p.stRef?.key === "api_key_custom" && !sameUrl(p.url, ctx5.chatCompletionSettings?.custom_url)) return false;
   }
-  if (p.proxyRef && !p.proxyMissing && activeProxy && p.proxyRef.name === activeProxy && st.proxyInUse()) return true;
+  if (p.syncTarget && p.key && store.isOutOfSync(p)) return false;
+  if (!p.syncTarget && p.proxyRef && p.proxyRef.hash === proxyHash(p.url, p.key) && !p.proxyMissing && activeProxy && p.proxyRef.name === activeProxy && st.proxyInUse()) return true;
+  if (p.key && source) return false;
   return !!p.stRef && !p.stMissing && activeRefs.has(refKey(p.stRef)) && st.usesSecretSlot(p.stRef.key);
 }
 async function linkNewProxy(p) {
@@ -2002,12 +2092,15 @@ function importIndex() {
     if (!position.has(p)) position.set(p, position.size);
     if (keyChanged && p.key) add(byKey, p.key, p);
     if (refChanged && p.stRef) add(byRef, refKey(p.stRef), p);
+    if (refChanged) {
+      for (const k of p.keyRing) if (k.ref) add(byRef, refKey(k.ref), p);
+    }
   };
   for (const p of store.profiles) index(p);
   return {
     index,
-    proxy: (r) => store.profiles.find((p) => !isModelProfile(p) && p.proxyRef?.name === r.name) || store.profiles.find((p) => !isModelProfile(p) && p.proxyRef?.hash === r.hash),
-    linked: (ref) => byRef.get(ref)?.find((p) => !isModelProfile(p) && p.stRef && refKey(p.stRef) === ref),
+    proxy: (r) => store.profiles.find((p) => !isModelProfile(p) && p.proxyRef?.name === r.name),
+    linked: (ref) => byRef.get(ref)?.find((p) => !isModelProfile(p) && (p.stRef && refKey(p.stRef) === ref || p.keyRing.some((k) => k.ref && refKey(k.ref) === ref))),
     pair: (key, url) => findProfileByPair(byKey.get(key?.trim())?.filter((p) => !isModelProfile(p)) || [], key, url)
   };
 }
@@ -2030,7 +2123,7 @@ function linkExtensionsFor(profileId, candidates) {
   if (!p?.key) return 0;
   const known = new Set(p.extRefs.map(extRefId));
   const fresh = [];
-  for (const s of candidates ?? scanExtensionSettings(ctx4.extensionSettings)) {
+  for (const s of candidates ?? scanExtensionSettings(ctx5.extensionSettings)) {
     if (s.key !== p.key || s.url && p.url && !sameUrl(s.url, p.url)) continue;
     for (const r of s.refs) if (!known.has(extRefId(r))) fresh.push(r);
   }
@@ -2042,16 +2135,19 @@ function linkExtensionsFor(profileId, candidates) {
 }
 function connectionProfileNames() {
   const map = /* @__PURE__ */ new Map();
-  for (const cp of ctx4.extensionSettings?.connectionManager?.profiles || []) {
+  for (const cp of ctx5.extensionSettings?.connectionManager?.profiles || []) {
     const id = cp?.["secret-id"];
-    if (id && cp.name && !map.has(id)) map.set(id, { name: String(cp.name), url: String(cp["api-url"] || "") });
+    if (!id || !cp.name) continue;
+    if (cp.mode === "cc" && cp.proxy && cp.proxy !== "None" && targetSource(cp) !== "custom") continue;
+    if (!map.has(id)) map.set(id, { name: String(cp.name), url: String(cp["api-url"] || ""), mode: cp.mode, model: String(cp.model || "") });
+    else if (map.get(id).model !== cp.model) map.get(id).model = "";
   }
   return map;
 }
 async function collectCandidates({ state: state2, extensions, presets, includeModels = true } = {}) {
   const canView = state2 !== null && await st.canView();
   const cm = connectionProfileNames();
-  const targets = includeModels ? modelTargets(ctx4.extensionSettings) : [];
+  const targets = includeModels ? modelTargets(ctx5.extensionSettings) : [];
   let secrets = [], readFailed = false;
   try {
     if (state2 !== null) secrets = await st.candidates(state2);
@@ -2099,6 +2195,9 @@ async function collectCandidates({ state: state2, extensions, presets, includeMo
       source: ST_SOURCE,
       provider: c.name,
       name: realName || c.name,
+      apiMode: named?.mode,
+      apiSource: SLOT_SOURCE[c.key] || "",
+      connectionModel: named?.model,
       connectionName: named?.name || "",
       realName,
       label: c.label,
@@ -2113,7 +2212,7 @@ async function collectCandidates({ state: state2, extensions, presets, includeMo
       sourceRefs: list.map(refKey),
       choiceGroup
     };
-    item.existing = lookup.linked(item.ref) || raw && lookup.pair(raw, item.url) || null;
+    item.existing = lookup.linked(item.ref) || null;
     items.push(item);
   };
   for (const list of groups.values()) {
@@ -2129,10 +2228,15 @@ async function collectCandidates({ state: state2, extensions, presets, includeMo
     for (const pr of proxyList) {
       if (coveredProxies.has(pr.name)) continue;
       const hash = proxyHash(pr.url, pr.password);
+      const info = st.localProxyInfo({ url: pr.url, proxyRef: { name: pr.name } });
       items.push({
         ref: `proxy:${hash}`,
         source: PROXY_SOURCE,
         provider: "代理预设",
+        apiSource: info.source,
+        proxyProtocol: info.source,
+        proxyModel: info.model,
+        connectionName: niceLabel(info.connectionName, pr.password),
         name: pr.name,
         realName: pr.name,
         url: pr.url,
@@ -2142,14 +2246,14 @@ async function collectCandidates({ state: state2, extensions, presets, includeMo
         proxyRef: { name: pr.name, hash },
         extRefs: [],
         active: pr.name === selected2,
-        existing: lookup.proxy({ name: pr.name, hash }) || lookup.pair(pr.password, pr.url)
+        existing: lookup.proxy({ name: pr.name, hash })
       });
     }
   } catch (err) {
     console.warn("[API Vault] proxy preset scan failed", err);
   }
   try {
-    for (const s of extensions ?? scanExtensionSettings(ctx4.extensionSettings)) {
+    for (const s of extensions ?? scanExtensionSettings(ctx5.extensionSettings)) {
       items.push({
         ref: extImportRef(s.source, s.key, s.url),
         source: s.source,
@@ -2217,12 +2321,12 @@ function applyImport(items) {
         continue;
       }
     }
-    const p = !it.model && (it.stRef && lookup.linked(refKey(it.stRef)) || it.proxyRef && lookup.proxy(it.proxyRef) || lookup.pair(it.key, it.url));
+    const p = !it.model && (it.stRef && lookup.linked(refKey(it.stRef)) || it.proxyRef && lookup.proxy(it.proxyRef) || !it.proxyRef && !it.stRef && lookup.pair(it.key, it.url));
     if (p) {
       const patch = { id: p.id };
       const knownRefs = new Set(p.importRefs);
       if (sourceRefs.some((r) => !knownRefs.has(r))) patch.importRefs = [.../* @__PURE__ */ new Set([...knownRefs, ...sourceRefs])];
-      if (it.stRef && (!p.stRef || p.stMissing)) {
+      if (it.stRef && (!p.stRef || p.stMissing) && (!p.key || p.key === it.key || !p.keyRing.some((k) => k.ref && k.ref.id === it.stRef.id))) {
         patch.stRef = it.stRef;
         patch.stLabel = it.label || "";
         patch.stMissing = false;
@@ -2235,6 +2339,12 @@ function applyImport(items) {
       if (it.proxyRef && (!p.proxyRef || p.proxyMissing)) {
         patch.proxyRef = it.proxyRef;
         patch.proxyMissing = false;
+      }
+      if (it.proxyRef && !p.syncTarget && !p.apiSource && it.proxyProtocol && sameUrl(p.url, it.url) && p.key === it.key && (!p.proxyRef || p.proxyRef.name === it.proxyRef.name)) {
+        if (!p.connectionName && it.connectionName) patch.connectionName = it.connectionName;
+        patch.apiSource = it.apiSource;
+        patch.proxyProtocol = it.proxyProtocol;
+        if (!p.model && it.proxyModel) patch.model = it.proxyModel;
       }
       const refs = mergeExtRefs(p.extRefs, it.extRefs || []);
       if (JSON.stringify(refs) !== JSON.stringify(p.extRefs)) patch.extRefs = refs;
@@ -2256,7 +2366,10 @@ function applyImport(items) {
     const created = store.upsert({
       name: it.name,
       connectionName: it.model ? it.name : it.connectionName,
-      model: it.model,
+      model: it.model || it.proxyModel || it.connectionModel,
+      apiMode: it.apiMode,
+      apiSource: it.apiSource,
+      proxyProtocol: it.proxyProtocol,
       nameAuto: !it.realName,
       url: it.url,
       key: it.key,
@@ -2266,7 +2379,7 @@ function applyImport(items) {
       stLabel: it.label || "",
       proxyRef: it.proxyRef,
       // Empty = "用于酒馆" goes through a proxy preset. Masked-only secrets fall back to their slot in syncToST.
-      syncTarget: it.model && it.stRef ? it.stRef.key : "",
+      syncTarget: it.stRef?.key || "",
       syncedHash: it.key && it.stRef ? hashKey(it.key) : "",
       extRefs: it.extRefs || [],
       // Only "酒馆" / "反向代理" make useful tags; a plugin's settings id ("st-chatu8") does not.
@@ -2323,7 +2436,7 @@ async function runScheduledSync() {
     const state2 = needsSecrets ? await st.state().catch(() => null) : null;
     retrySecretRead = needsSecrets && state2 === null;
     const presets = { list: await proxy.list().catch(() => null), selected: await proxy.selectedName().catch(() => "") };
-    const sources = { state: state2, presets, extensions: scanExtensionSettings(ctx4.extensionSettings) };
+    const sources = { state: state2, presets, extensions: scanExtensionSettings(ctx5.extensionSettings) };
     if (job.discover && store.options.autoImport) {
       if (Date.now() < busyUntil) scheduleSync(job);
       else await autoImport({ sources });
@@ -2345,7 +2458,7 @@ async function reconcileProxies(snapshot) {
   const byName2 = new Map(presets.map((x) => [x.name, x]));
   const taken = (n) => store.profiles.some((o) => o.proxyRef?.name === n);
   for (const p of store.profiles) {
-    if (!p.proxyRef) continue;
+    if (!p.proxyRef || p.syncTarget) continue;
     let pr = byName2.get(p.proxyRef.name);
     if (!pr) {
       pr = presets.find((x) => proxyHash(x.url, x.password) === p.proxyRef.hash && !taken(x.name));
@@ -2377,6 +2490,12 @@ async function reconcileProxies(snapshot) {
         p.modelsAt = 0;
       }
       p.url = pr.url;
+      const match = p.keyRing.findIndex((row) => row.value === pr.password);
+      if (match >= 0) p.keyIndex = match;
+      else if (p.keyRing.length > 1) {
+        p.keyIndex = p.keyRing.length;
+        p.keyRing.push({ value: pr.password, note: "酒馆更新" });
+      } else p.keyRing[0] = { value: pr.password, note: p.keyRing[0].note };
       p.key = pr.password;
       p.proxyRef = { name: pr.name, hash };
       changed = true;
@@ -2385,10 +2504,10 @@ async function reconcileProxies(snapshot) {
   return changed;
 }
 function extensionRefMatches(p, r) {
-  const value = readAt(ctx4.extensionSettings, r.segs, r.keyProp);
+  const value = readAt(ctx5.extensionSettings, r.segs, r.keyProp);
   if (typeof value !== "string" || hashKey(value.trim()) !== r.hash && value.trim() !== p.key) return false;
   if (!r.urlProp) return true;
-  const url = readAt(ctx4.extensionSettings, r.segs, r.urlProp);
+  const url = readAt(ctx5.extensionSettings, r.segs, r.urlProp);
   return typeof url === "string" && urlIdentity(url) === urlIdentity(r.urlSeen ?? p.url);
 }
 async function reconcile({ state: snapshot, presets, extensions } = {}) {
@@ -2455,14 +2574,14 @@ async function reconcile({ state: snapshot, presets, extensions } = {}) {
     const kept = p.extRefs.filter((r) => {
       if (!extensionRefMatches(p, r)) return false;
       if (r.urlProp && r.urlSeen === void 0) {
-        r.urlSeen = readAt(ctx4.extensionSettings, r.segs, r.urlProp);
+        r.urlSeen = readAt(ctx5.extensionSettings, r.segs, r.urlProp);
         changed = true;
       }
       return true;
     });
     for (const r of kept) {
       if (!r.nameProp) continue;
-      const n = readAt(ctx4.extensionSettings, r.segs, r.nameProp);
+      const n = readAt(ctx5.extensionSettings, r.segs, r.nameProp);
       if (typeof n !== "string" || n.trim() === r.nameSeen) continue;
       if (n.trim() && (p.nameAuto || p.name === r.nameSeen)) {
         p.name = n.trim();
@@ -2479,7 +2598,7 @@ async function reconcile({ state: snapshot, presets, extensions } = {}) {
   const claimed = /* @__PURE__ */ new Set();
   for (const p of store.profiles) for (const r of p.extRefs) claimed.add(extRefId(r));
   const byKey = /* @__PURE__ */ new Map();
-  for (const s of extensions ?? scanExtensionSettings(ctx4.extensionSettings)) {
+  for (const s of extensions ?? scanExtensionSettings(ctx5.extensionSettings)) {
     if (!byKey.has(s.key)) byKey.set(s.key, []);
     byKey.get(s.key).push(s);
   }
@@ -2503,29 +2622,32 @@ async function reconcile({ state: snapshot, presets, extensions } = {}) {
   if (changed) store.save();
   else if (activeChanged) store.notify();
 }
-function pushToExtensions(p) {
+function pushToExtensions(p, keyOnly = false) {
   if (!p.key || !p.extRefs.length) return 0;
   const hash = hashKey(p.key);
   const set = (r, prop, value) => {
-    const cur = readAt(ctx4.extensionSettings, r.segs, prop);
-    return typeof cur === "string" && cur.trim() !== value && writeAt(ctx4.extensionSettings, r.segs, prop, value);
+    const cur = readAt(ctx5.extensionSettings, r.segs, prop);
+    return typeof cur === "string" && cur.trim() !== value && writeAt(ctx5.extensionSettings, r.segs, prop, value);
   };
-  let n = 0;
+  const updated = [];
   p.extRefs = p.extRefs.filter((r) => extensionRefMatches(p, r));
   for (const r of p.extRefs) {
-    if (typeof readAt(ctx4.extensionSettings, r.segs, r.keyProp) !== "string") continue;
+    if (typeof readAt(ctx5.extensionSettings, r.segs, r.keyProp) !== "string") continue;
     let touched = set(r, r.keyProp, p.key);
-    if (r.urlProp && p.url && set(r, r.urlProp, p.url)) touched = true;
-    if (r.nameProp && !p.nameAuto && set(r, r.nameProp, p.name)) {
+    if (!keyOnly && r.urlProp && p.url && set(r, r.urlProp, p.url)) touched = true;
+    if (!keyOnly && r.nameProp && !p.nameAuto && set(r, r.nameProp, p.name)) {
       r.nameSeen = p.name;
       touched = true;
     }
     r.hash = hash;
-    if (r.urlProp) r.urlSeen = readAt(ctx4.extensionSettings, r.segs, r.urlProp);
-    if (touched) n++;
+    if (r.urlProp) r.urlSeen = readAt(ctx5.extensionSettings, r.segs, r.urlProp);
+    if (touched) updated.push(r);
   }
-  if (n) ctx4.saveSettingsDebounced();
-  return n;
+  if (updated.length) {
+    notifyBoundSyncTargets(updated);
+    ctx5.saveSettingsDebounced();
+  }
+  return updated.length;
 }
 async function pushToProxy(p) {
   if (!p.proxyRef || p.proxyMissing) return false;
@@ -2542,13 +2664,20 @@ async function pushToProxy(p) {
   p.proxyRef = { name: r.name, hash: proxyHash(r.url, r.password) };
   return true;
 }
+function knownId(p, slot) {
+  const row = p.keyRing?.[p.keyIndex];
+  return row?.value === p.key && row.ref?.key === slot ? row.ref.id : null;
+}
+function keepSecret(p, slot, id) {
+  return p.keyRing.length > 1 || modelUsesSecret(ctx5.extensionSettings, slot, id) || ctx5.extensionSettings.connectionManager?.profiles?.some((c) => c?.["secret-id"] === id) || store.profiles.some((other2) => other2 !== p && (other2.stRef?.id === id || other2.keyRing.some((r) => r.ref?.id === id)));
+}
 async function pushKeyToST(p) {
   const { key: slot, id: oldId } = p.stRef;
   const wasActive = activeRefs.has(refKey(p.stRef));
   busyUntil = Date.now() + 3e3;
-  const same = await st.findSame(slot, p.key);
+  const same = await st.findSame(slot, p.key, knownId(p, slot));
   requireLiveProfile(p);
-  if (same && same.id !== oldId) {
+  if (same) {
     if (wasActive && !same.active) await st.rotate(slot, same.id);
     p.stRef = { key: slot, id: same.id };
     p.stLabel = same.label || "";
@@ -2560,14 +2689,16 @@ async function pushKeyToST(p) {
   requireLiveProfile(p, slot + ":" + newId);
   store.settings.seenRefs.push(`${slot}:${newId}`);
   const prevActive = !wasActive && [...activeRefs].find((r) => r.startsWith(`${slot}:`));
-  if (!modelUsesSecret(ctx4.extensionSettings, slot, oldId)) await st.remove(slot, oldId);
+  if (!keepSecret(p, slot, oldId)) await st.remove(slot, oldId);
   if (prevActive) await st.rotate(slot, prevActive.slice(slot.length + 1));
   p.stRef = { key: slot, id: newId };
   p.stLabel = p.name;
   p.syncedHash = hashKey(p.key);
 }
-async function pushProfile(profile, { isNew = false } = {}) {
+async function pushProfile(profile, { isNew = false, keySwitch = false } = {}) {
   if (!store.get(profile.id) || !store.options.autoSync) return [];
+  const mismatch = st.proxyTargetError(profile);
+  if (mismatch) throw new Error(mismatch);
   await reconcile().catch((err) => console.warn("[API Vault] reconcile failed", err));
   const p = store.get(profile.id);
   if (!p) return [];
@@ -2577,12 +2708,13 @@ async function pushProfile(profile, { isNew = false } = {}) {
     const name = await linkNewProxy(p);
     if (name) done.push(`酒馆的代理预设「${name}」`);
   }
-  if (p.stRef && !p.stMissing) {
-    const keyChanged = p.key && p.syncedHash !== hashKey(p.key) && p.stRef.key === (p.syncTarget || p.stRef.key);
+  if (p.stRef && !p.stMissing && (p.syncTarget === p.stRef.key || !p.apiSource && !p.syncTarget && !p.proxyRef)) {
+    const keyChanged = p.key && p.syncedHash !== hashKey(p.key) && p.stRef.key === (p.syncTarget || p.stRef.key) && !(p.stRef.key === "api_key_makersuite" && st.localProxyRoot(p.url));
     if (keyChanged) {
       await pushKeyToST(p);
+      p.keyRing[p.keyIndex].ref = { ...p.stRef };
       done.push(`酒馆「${st.providerName(p.stRef.key)}」的密钥`);
-    } else if (!isModelProfile(p) && p.name !== p.stLabel) {
+    } else if (!keySwitch && !isModelProfile(p) && p.name !== p.stLabel) {
       await st.rename(p.stRef.key, p.stRef.id, p.name);
       p.stLabel = p.name;
       done.push("酒馆里的名称");
@@ -2590,10 +2722,10 @@ async function pushProfile(profile, { isNew = false } = {}) {
     if (p.stRef.key === "api_key_custom" && p.url && isActiveInST(p)) st.setCustomUrl(p.url);
   }
   busyUntil = Date.now() + 3e3;
-  if (await pushToProxy(p)) done.push(`酒馆的代理预设「${p.proxyRef.name}」`);
-  const n = pushToExtensions(p);
+  if (!p.syncTarget && await pushToProxy(p)) done.push(`酒馆的代理预设「${p.proxyRef.name}」`);
+  const n = keySwitch ? 0 : pushToExtensions(p);
   if (n) done.push(`${n} 个扩展的设置`);
-  if (p.model && isActiveInST(p) && st.currentModel() !== p.model && st.applyModel(p.model)) {
+  if (p.model && isActiveInST(p, { checkModel: false }) && st.currentModel() !== p.model && st.applyModel(p.model)) {
     done.push("酒馆当前的模型");
   }
   store.save();
@@ -2603,13 +2735,21 @@ async function pushProfile(profile, { isNew = false } = {}) {
 async function syncToST(profile, target2, { remember = true } = {}) {
   const p = store.get(profile.id) || profile;
   requireLiveProfile(p);
-  const saved = savedTarget(ctx4.extensionSettings, p);
+  const mismatch = st.proxyTargetError(target2 ? { ...p, syncTarget: target2 } : p);
+  if (mismatch) throw new Error(mismatch);
+  const { source } = st.localProxyInfo(p);
+  if (!target2 && p.apiMode === "tc") throw new Error("请在酒馆的「API 连接配置」里切换文本补全模型");
+  if (!target2 && source && p.url && !isModelProfile(p) && typeof document !== "undefined") st.useSlot("api_key_" + source, { keepProxy: true });
+  if (!target2 && source && !isModelProfile(p) && source !== ctx5.chatCompletionSettings?.chat_completion_source) {
+    throw new Error(`这条代理使用 ${st.providerName("api_key_" + source)}，请先切换酒馆的聊天补全来源。`);
+  }
+  const saved = savedTarget(ctx5.extensionSettings, p);
   if (!target2 && saved?.mode === "tc") throw new Error("请在酒馆的「API 连接配置」里切换文本补全模型");
-  if (!target2 && saved && p.proxyRef && targetSource(saved) !== ctx4.chatCompletionSettings?.chat_completion_source) {
+  if (!target2 && saved && p.proxyRef && targetSource(saved) !== ctx5.chatCompletionSettings?.chat_completion_source) {
     throw new Error("当前聊天补全来源与保存的模型不同，请先在酒馆的「API 连接配置」里切换来源");
   }
   const maskedOnly = !p.key && p.stRef && !p.stMissing ? p.stRef.key : "";
-  const followCustom = !target2 && !p.syncTarget && p.key && p.url && !isModelProfile(p) ? st.keepsOwnUrl() : "";
+  const followCustom = !target2 && !source && !p.proxyRef && !p.syncTarget && p.key && p.url && !isModelProfile(p) ? st.keepsOwnUrl() : "";
   const slotTarget = target2 || (p.syncTarget && p.syncTarget !== "none" ? p.syncTarget : "") || maskedOnly || followCustom;
   if (!slotTarget) {
     if (!p.url) throw new Error("这个配置没有填地址，没法设成反向代理");
@@ -2633,7 +2773,7 @@ async function syncToST(profile, target2, { remember = true } = {}) {
   const key = linked && isModelProfile(p) ? p.key : await resolveKey(p);
   const syncTarget = remember && !followCustom ? slot : p.syncTarget;
   const unchanged = linked && (!key || p.syncedHash === hashKey(key));
-  const same = !unchanged && key ? await st.findSame(slot, key) : null;
+  const same = !unchanged && key ? await st.findSame(slot, key, knownId(p, slot)) : null;
   requireLiveProfile(p);
   if (unchanged) {
     await st.rotate(p.stRef.key, p.stRef.id);
@@ -2647,7 +2787,7 @@ async function syncToST(profile, target2, { remember = true } = {}) {
     const id = await st.write(slot, key, p.name);
     if (!id) throw new Error("酒馆没有接受这个密钥");
     requireLiveProfile(p, slot + ":" + id);
-    if (linked && !modelUsesSecret(ctx4.extensionSettings, slot, p.stRef.id)) await st.remove(slot, p.stRef.id).catch(() => {
+    if (linked && !keepSecret(p, slot, p.stRef.id)) await st.remove(slot, p.stRef.id).catch(() => {
     });
     requireLiveProfile(p, slot + ":" + id);
     store.upsert({ id: p.id, syncTarget, stLabel: p.name, stMissing: false });
@@ -2667,10 +2807,10 @@ async function syncToST(profile, target2, { remember = true } = {}) {
 // src/probe.js
 var STATUS = "/api/backends/chat-completions/status";
 var TIMEOUT = 2e4;
-var ctx5 = null;
+var ctx6 = null;
 var latestProbe = /* @__PURE__ */ new Map();
 function initProbe(context) {
-  ctx5 = context;
+  ctx6 = context;
 }
 var ProbeError = class extends Error {
   constructor(message, status = 0) {
@@ -2696,7 +2836,7 @@ function timeoutSignal(ms) {
 async function postST(path, body) {
   const res = await fetch(path, {
     method: "POST",
-    headers: ctx5.getRequestHeaders(),
+    headers: ctx6.getRequestHeaders(),
     body: JSON.stringify(body),
     signal: timeoutSignal(TIMEOUT)
   });
@@ -2753,7 +2893,7 @@ function stSecretBody(p) {
   return body;
 }
 function credentials(p) {
-  return JSON.stringify([p.url || "", p.key || "", p.stRef?.key || "", p.stRef?.id ?? null, !!p.stMissing]);
+  return JSON.stringify([p.url || "", p.key || "", p.syncTarget || "", p.apiMode || "cc", p.apiSource || "", p.proxyProtocol || "", p.stRef?.key || "", p.stRef?.id ?? null, !!p.stMissing]);
 }
 function save(p, token, patch) {
   const current2 = p.id && store.get(p.id);
@@ -2769,6 +2909,8 @@ async function probe(profile) {
   if (p.id) latestProbe.set(p.id, token);
   const t0 = performance.now();
   try {
+    const mismatch = st.proxyTargetError(p);
+    if (mismatch) throw new ProbeError(mismatch);
     const key = p.key || await resolveKey(p);
     if (key) p.key = key;
     let models;
@@ -2777,6 +2919,11 @@ async function probe(profile) {
     if (!key && p.stRef && !p.stMissing) {
       models = await modelsViaST(stSecretBody(p));
       via = "酒馆保存的密钥";
+    } else if (st.localProxyInfo(p).source === "claude") {
+      throw new ProbeError("酒馆不支持通过 Claude 反向代理获取模型列表，请直接填写模型后在酒馆测试。");
+    } else if (st.localGoogleProxy(p)) {
+      models = await modelsViaST({ chat_completion_source: "makersuite", reverse_proxy: base, proxy_password: key });
+      via = "Google AI Studio 反向代理";
     } else {
       const bases = baseCandidates(p.url);
       if (!bases.length) throw new ProbeError("没有填写地址");
@@ -3082,6 +3229,7 @@ function flash(el) {
   );
 }
 function bindingEntry(el, kind, profileId) {
+  if (ST_PROXY_FIELDS.has(el.id) || stKeySlot(el)) return null;
   const fp = rememberField(el);
   const value = String(el.value || "").trim();
   const place = fieldPlace(el, { opener: openerFor(el) });
@@ -3145,6 +3293,11 @@ function findField(fp, kind) {
 async function writeBound(fp, b, el, { force = false } = {}) {
   const p = store.get(b.profileId);
   if (!p) return "nodata";
+  if (ST_PROXY_FIELDS.has(el.id) || stKeySlot(el)) return "skip";
+  if (!force && b.kind === KIND.KEY) {
+    const url = findPartner(el, KIND.URL)?.value.trim();
+    if (url && p.url && !sameUrl(url, p.url)) return "skip";
+  }
   const want = b.kind === KIND.URL ? p.url : await resolveKey(p);
   if (!want) return "nodata";
   const cur = String(el.value || "").trim();
@@ -3174,9 +3327,10 @@ async function syncBinding(fp) {
   if (!el) return "absent";
   return writeBound(fp, b, el, { force: true });
 }
-async function syncProfileFields(profileId, { force = false } = {}) {
+async function syncProfileFields(profileId, { force = false, keysOnly = false } = {}) {
   let n = 0;
   for (const [fp, b] of store.bindingsFor(profileId)) {
+    if (keysOnly && b.kind !== KIND.KEY) continue;
     const el = findField(fp, b.kind);
     if (el && await writeBound(fp, b, el, { force }) === "done") n++;
   }
@@ -3230,6 +3384,10 @@ async function fillProfile(profile, el = target?.el, { quiet = false, keepFilled
   const slot = stKeySlot(kind === KIND.KEY ? el : findPartner(el, KIND.KEY));
   if (slot) {
     if (quiet) return false;
+    if (!profile.syncTarget && (profile.apiSource || profile.proxyRef) && slot !== "api_key_custom") {
+      toastr.warning("该配置使用反向代理，请从代理密码框选择，或点「用于酒馆」。", TITLE);
+      return false;
+    }
     try {
       const what = await syncToST(profile, slot, { remember: false });
       const cur = store.get(profile.id) || profile;
@@ -3795,6 +3953,7 @@ async function maybeAutoFill(el) {
   if (p) await fillProfile(p, el, { quiet: true, keepFilled: true });
 }
 function autoBind(el, kind) {
+  if (ST_PROXY_FIELDS.has(el.id) || stKeySlot(el)) return false;
   const { key, url, partner } = readPair(el, kind);
   if (key.length < 8 || UUID2.test(key)) return false;
   const p = findProfileByPair(store.profiles, key, url);
@@ -3886,6 +4045,254 @@ function initFill(opts = {}) {
   });
 }
 
+// src/credentials.js
+function routeFor(p) {
+  const slot = p.syncTarget || !p.proxyRef && !p.key && p.stRef?.key || "";
+  const source = SLOT_SOURCE[slot] || p.apiSource || st.localProxyInfo(p).source || (slot ? "slot:" + slot : "");
+  return { source, slot };
+}
+function methodOptions(source, slot) {
+  if (!source) return '<option value="">反向代理预设（沿用原设置）</option>';
+  if (source === "custom") return '<option value="api_key_custom">自定义端点</option>';
+  const direct = source.startsWith("slot:") ? source.slice(5) : "api_key_" + source;
+  const proxy2 = PROXY_SOURCES.has(source) ? '<option value="">反向代理</option>' : "";
+  return proxy2 + `<option value="${esc(direct)}" ${slot ? "selected" : ""}>直连 · API 密钥</option>`;
+}
+function routeFields(p) {
+  const { source, slot } = routeFor(p);
+  const tc = p.apiMode === "tc";
+  const choices = /* @__PURE__ */ new Map([["", "未指定（沿用原设置）"], ["custom", "自定义（兼容 OpenAI）"]]);
+  for (const [key, api] of Object.entries(SLOT_SOURCE)) if (!choices.has(api)) choices.set(api, st.providerName(key));
+  for (const k of st.secretKeys()) if (!SLOT_SOURCE[k]) choices.set("slot:" + k, st.providerName(k));
+  if (!choices.has(source)) choices.set(source, slot ? st.providerName(slot) : source);
+  return `<div class="avm-route">
+        <label class="avm-label">API
+            <select name="apiMode" disabled><option value="${tc ? "tc" : "cc"}">${tc ? "文本补全" : "聊天补全"}</option></select>
+        </label>
+        <label class="avm-label">${tc ? "文本" : "聊天"}补全来源
+            <select name="apiSource" ${tc ? "disabled" : ""}>${[...choices].map(([id, label]) => `<option value="${esc(id)}" ${id === source ? "selected" : ""}>${esc(label)}</option>`).join("")}</select>
+        </label>
+        <label class="avm-label">连接方式
+            <select name="syncTarget" ${tc ? "disabled" : ""}>${tc ? `<option value="${esc(slot)}">保留酒馆配置</option>` : methodOptions(source, slot)}</select>
+        </label>
+    </div>`;
+}
+function changeRoute(form, sourceChanged) {
+  const fields = form.elements;
+  const source = fields.apiSource.value;
+  if (sourceChanged) fields.syncTarget.innerHTML = methodOptions(source, "");
+  const target2 = fields.syncTarget.value;
+  const url = fields.url;
+  const old = url.dataset.defaultUrl;
+  const provider = target2 && target2 !== "api_key_custom" ? st.providerUrl(target2) : "";
+  if (!url.value || url.value === old) url.value = provider;
+  url.dataset.defaultUrl = provider;
+  form.querySelector('[data-role="address-title"]').textContent = !target2 ? "代理服务器 URL" : "API 地址";
+  form.querySelector('[data-role="key-title"]').textContent = !target2 ? "代理密码" : "密钥";
+  url.placeholder = source === "makersuite" && !target2 ? "http://127.0.0.1:8080" : "https://api.openai.com/v1";
+}
+function keyTail(value) {
+  const raw = String(value || "").trim();
+  return raw.length > 8 ? "•••• " + raw.slice(-4) : maskKey(raw);
+}
+function keyRow(row, checked, hint = "") {
+  return `<div class="avm-key-row">
+        <label class="avm-pick-key" title="选用"><input type="radio" name="activeKey" aria-label="选用密钥" ${checked ? "checked" : ""}></label>
+        <input type="text" name="keyNote" value="${esc(row.note || "")}" placeholder="备注" aria-label="密钥备注" autocomplete="off">
+        <div class="avm-key-value">
+            <input name="key" type="password" aria-label="密钥" value="${esc(row.value)}" placeholder="${hint ? "仅掩码" : "输入密钥"}" spellcheck="false" autocomplete="new-password" autocapitalize="off" data-lpignore="true" data-1p-ignore data-bwignore data-form-type="other">
+            <span class="avm-key-tail" aria-hidden="true">${esc(keyTail(row.value))}</span>
+        </div>
+        <button type="button" class="avm-icon-btn" data-act="toggle-key" aria-label="查看这把密钥" aria-pressed="false"><i class="fa-solid fa-eye"></i></button>
+        ${hint ? '<button type="button" class="avm-icon-btn" data-act="reveal" aria-label="尝试从酒馆读取密钥原文"><i class="fa-solid fa-unlock"></i></button>' : ""}
+        <button type="button" class="avm-icon-btn" data-act="remove-key" aria-label="移除这把密钥"><i class="fa-solid fa-trash-can"></i></button>
+    </div>`;
+}
+function keyFields(v) {
+  const hint = !v.key && v.stRef ? `仅酒馆可用（${v.keyHint || "掩码"}）` : "";
+  const rows = v.keyRing || [{ value: "" }];
+  const current2 = rows[v.keyIndex || 0];
+  const label = current2.value ? (current2.note || "密钥 " + ((v.keyIndex || 0) + 1)) + "  ·  " + maskKey(current2.value) : hint ? "仅酒馆可用 · 原文已隐藏" : "点此填写密钥";
+  return `<section class="avm-keys">
+        <div class="avm-key-head"><strong data-role="key-title">${routeFor(v).slot ? "密钥" : "代理密码"}</strong>
+            <span class="avm-hint" data-role="key-count">共 ${rows.length} 把</span>
+        </div>
+        <button type="button" class="avm-key-summary" data-act="open-keys" aria-haspopup="dialog" aria-expanded="false">
+            <i class="fa-solid fa-key"></i><span data-role="key-summary">${esc(label)}</span>
+            <b>管理</b><i class="fa-solid fa-chevron-up"></i>
+        </button>
+        <div class="avm-key-layer" hidden>
+            <div class="avm-drawer-shade" data-act="cancel-keys" aria-hidden="true"></div>
+            <section class="avm-key-drawer" role="dialog" aria-modal="true" aria-label="密钥管理">
+                <div class="avm-drawer-title">
+                    <strong>密钥管理</strong><span class="avm-hint" data-role="drawer-count"></span>
+                    <button type="button" class="avm-icon-btn" data-act="cancel-keys" aria-label="取消密钥改动"><i class="fa-solid fa-xmark"></i></button>
+                </div>
+                <input type="search" data-role="filter-keys" aria-label="搜索密钥备注、序号或尾号" placeholder="搜索备注、序号或后四位" hidden>
+                <div class="avm-key-list">${rows.map((row, i) => keyRow(row, i === (v.keyIndex || 0), hint)).join("")}</div>
+                <div class="avm-hint" data-role="key-empty" hidden>没有匹配的密钥</div>
+                <div class="avm-hint">${hint ? "酒馆只提供了掩码。请先读取或补填原文，再添加其他密钥。" : "一次选用一把。返回编辑页保存后，绑定的插件会跟着切换。"}</div>
+                <div class="avm-key-footer">
+                    <button type="button" class="avm-btn" data-act="add-key"><i class="fa-solid fa-plus"></i> 添加密钥</button>
+                    <button type="button" class="avm-btn is-primary" data-act="done-keys"><i class="fa-solid fa-check"></i> 完成</button>
+                </div>
+            </section>
+        </div>
+    </section>`;
+}
+function keyPicker(p, disabled) {
+  const rows = p.keyRing;
+  if (rows.length === 1) return rows[0].note ? `<span class="avm-hint">密钥备注 · ${esc(rows[0].note)}</span>` : "";
+  return `<label class="avm-key-switch">使用密钥
+        <select data-role="key-switch" aria-label="切换密钥并更新绑定插件" ${disabled ? "disabled" : ""}>
+            ${rows.map((row, i) => `<option value="${i}" ${i === p.keyIndex ? "selected" : ""}>${i + 1} · ${esc(row.note || "密钥")} · ${esc(maskKey(row.value))}</option>`).join("")}
+        </select>
+    </label>`;
+}
+function selectedInput(form) {
+  return form.querySelector("[name=activeKey]:checked").closest(".avm-key-row").querySelector("[name=key]");
+}
+function readKeys(form, saved) {
+  const rows = [...form.querySelectorAll(".avm-key-row")];
+  const keyIndex = rows.findIndex((row) => row.querySelector("[name=activeKey]").checked);
+  const keyRing = rows.map((row) => {
+    const value = row.querySelector("[name=key]").value.trim();
+    const note = row.querySelector("[name=keyNote]").value.trim();
+    const ref = saved?.keyRing.find((k) => k.value === value)?.ref;
+    return { value, note, ...ref ? { ref } : {} };
+  });
+  return { keyIndex, keyRing, key: keyRing[keyIndex]?.value || "" };
+}
+
+// src/key-drawer.js
+var drafts = /* @__PURE__ */ new WeakMap();
+var wired = /* @__PURE__ */ new WeakSet();
+function drawerOpen(root2) {
+  return !!root2.querySelector(".avm-key-layer:not([hidden])");
+}
+function updateSummary(form) {
+  const input = selectedInput(form);
+  const row = input.closest(".avm-key-row");
+  const note = row.querySelector("[name=keyNote]").value.trim();
+  const count = form.querySelectorAll(".avm-key-row").length;
+  const name = note || "密钥 " + (Array.from(row.parentElement.children).indexOf(row) + 1);
+  const label = input.value.trim() ? name + "  ·  " + maskKey(input.value) : row.querySelector("[data-act=reveal]") ? "仅酒馆可用 · 原文已隐藏" : "点此填写密钥";
+  form.querySelector("[data-role=key-summary]").textContent = label;
+  form.querySelector("[data-role=key-count]").textContent = "共 " + count + " 把";
+}
+function setBackground(form, suspended) {
+  const root2 = form.closest(".avm-panel");
+  root2.classList.toggle("avm-managing-keys", suspended);
+  for (const el of root2.querySelectorAll(".avm-head, .avm-subhead, .avm-form > :not(.avm-keys), .avm-keys > :not(.avm-key-layer)")) {
+    if (suspended) el.setAttribute("inert", "");
+    else el.removeAttribute("inert");
+  }
+}
+function resetEyes(form) {
+  for (const eye of form.querySelectorAll("[data-act=toggle-key]")) {
+    eye.closest(".avm-key-row").querySelector("[name=key]").type = "password";
+    eye.setAttribute("aria-pressed", "false");
+    eye.setAttribute("aria-label", "查看这把密钥");
+    eye.querySelector("i").className = "fa-solid fa-eye";
+  }
+}
+function filterKeys(form, clear = false) {
+  const rows = [...form.querySelectorAll(".avm-key-row")];
+  const search = form.querySelector("[data-role=filter-keys]");
+  if (clear || rows.length < 5) search.value = "";
+  search.hidden = rows.length < 5;
+  search.closest(".avm-key-drawer").classList.toggle("is-long", !search.hidden);
+  const term = search.value.trim().toLowerCase();
+  let shown = 0;
+  rows.forEach((row, i) => {
+    const note = row.querySelector("[name=keyNote]").value;
+    const tail = maskKey(row.querySelector("[name=key]").value).slice(-4);
+    row.hidden = ![i + 1, note, tail].some((x) => String(x).toLowerCase().includes(term));
+    row.querySelector("[name=activeKey]").setAttribute("aria-label", "选用密钥 " + (i + 1));
+    row.querySelector("[name=keyNote]").placeholder = "备注 " + (i + 1);
+    row.querySelector(".avm-key-tail").textContent = keyTail(row.querySelector("[name=key]").value);
+    if (!row.hidden) shown++;
+  });
+  form.querySelector("[data-role=key-empty]").hidden = !!shown;
+  form.querySelector("[data-role=drawer-count]").textContent = "共 " + rows.length + " 把";
+}
+function focusRow(row, focus) {
+  if (focus) row.querySelector("[name=key]").focus({ preventScroll: true });
+  row.scrollIntoView({ block: "nearest", inline: "nearest" });
+}
+function openKeys(form) {
+  const layer2 = form.querySelector(".avm-key-layer");
+  if (drafts.has(form)) return;
+  drafts.set(form, form.querySelector(".avm-key-list").cloneNode(true));
+  layer2.querySelector(".avm-key-list").scrollTop = 0;
+  if (!wired.has(layer2)) {
+    wired.add(layer2);
+    swipeToClose(layer2.querySelector(".avm-drawer-title"), layer2.querySelector(".avm-key-drawer"), () => closeKeys(form));
+  }
+  layer2.hidden = false;
+  setBackground(form, true);
+  const trigger = form.querySelector("[data-act=open-keys]");
+  trigger.setAttribute("aria-expanded", "true");
+  filterKeys(form, true);
+  layer2.querySelector("button[data-act=cancel-keys]").focus({ preventScroll: true });
+  const active = selectedInput(form);
+  focusRow(active.closest(".avm-key-row"), !active.value && !layer2.querySelector("[data-act=reveal]"));
+}
+function closeKeys(form, accept = false) {
+  const original = drafts.get(form);
+  if (!original) return false;
+  const layer2 = form.querySelector(".avm-key-layer");
+  if (accept) {
+    const { keyRing } = readKeys(form);
+    const seen = /* @__PURE__ */ new Set();
+    const index = keyRing.findIndex((row) => {
+      if (keyRing.length > 1 && (!row.value || seen.has(row.value))) return true;
+      seen.add(row.value);
+      return false;
+    });
+    if (index >= 0) {
+      filterKeys(form, true);
+      const row = layer2.querySelectorAll(".avm-key-row")[index];
+      focusRow(row, true);
+      const input = row.querySelector("[name=key]");
+      input.setCustomValidity(keyRing[index].value ? "密钥已重复" : "请填入密钥或移除空行");
+      input.reportValidity();
+      input.setCustomValidity("");
+      return false;
+    }
+  } else {
+    form.querySelector(".avm-key-list").replaceWith(original);
+  }
+  drafts.delete(form);
+  resetEyes(form);
+  filterKeys(form, true);
+  layer2.hidden = true;
+  setBackground(form, false);
+  updateSummary(form);
+  const trigger = form.querySelector("[data-act=open-keys]");
+  trigger.setAttribute("aria-expanded", "false");
+  trigger.focus({ preventScroll: true });
+  return true;
+}
+function addKey(form) {
+  const list = form.querySelector(".avm-key-list");
+  const empty = [...list.children].find((row) => !row.querySelector("[name=key]").value.trim());
+  if (!empty) list.insertAdjacentHTML("beforeend", keyRow({ value: "" }, false));
+  filterKeys(form, true);
+  focusRow(empty || list.lastElementChild, true);
+}
+function removeKey(form, button) {
+  const row = button.closest(".avm-key-row");
+  const list = row.parentElement;
+  if (list.children.length < 2) return;
+  const next2 = row.nextElementSibling || row.previousElementSibling;
+  const active = row.querySelector("[name=activeKey]").checked;
+  row.remove();
+  if (active) next2.querySelector("[name=activeKey]").checked = true;
+  filterKeys(form, true);
+  next2.querySelector("[name=activeKey]").focus({ preventScroll: true });
+}
+
 // src/backup.js
 var FORMAT = "st-api-vault";
 var MAX_BACKUP_BYTES = 32 * 1024 * 1024;
@@ -3899,6 +4306,11 @@ function portable(p) {
     model: p.model,
     note: p.note,
     syncTarget: p.syncTarget || (!p.key || !p.url) && p.stRef?.key || "",
+    proxyProtocol: p.proxyProtocol || "",
+    apiMode: p.apiMode || "cc",
+    apiSource: p.apiSource || "",
+    keyIndex: p.keyIndex || 0,
+    keyRing: (p.keyRing || [{ value: p.key }]).map((r) => ({ value: r.value, note: r.note || "" })),
     tags: [...p.tags],
     favModels: [...p.favModels]
   };
@@ -3929,6 +4341,7 @@ async function makeBackup(profiles, secrets) {
         continue;
       }
     }
+    data.keyRing[data.keyIndex].value = data.key;
     if (data.key || data.url) entries.push(data);
     else skipped.push(data.name);
   }
@@ -3945,10 +4358,10 @@ function readBackup(text2) {
   if (data.version !== 1) throw new Error("当前管理器不支持这个备份版本。");
   if (!Array.isArray(data.profiles) || !data.profiles.length) throw new Error("备份里没有配置。");
   return data.profiles.map((row, i) => {
-    if (!row || !textFields.every((k) => typeof row[k] === "string") || !listFields.every((k) => Array.isArray(row[k]) && row[k].every((v) => typeof v === "string")) || !(row.url.trim() || row.key.trim())) {
+    if (!row || !textFields.every((k) => typeof row[k] === "string") || !listFields.every((k) => Array.isArray(row[k]) && row[k].every((v) => typeof v === "string")) || row.keyRing !== void 0 && (!Array.isArray(row.keyRing) || !Number.isInteger(row.keyIndex) || row.keyRing[row.keyIndex]?.value !== row.key || row.keyRing.some((k) => typeof k?.value !== "string" || typeof k.note !== "string" || row.keyRing.length > 1 && !k.value.trim())) || !(row.url.trim() || row.key.trim())) {
       throw new Error(`第 ${i + 1} 项配置不完整，已取消恢复。`);
     }
-    return portable(createProfile(Object.fromEntries([...textFields, ...listFields].map((k) => [k, row[k]]))));
+    return portable(createProfile(Object.fromEntries([...textFields, ...listFields, "proxyProtocol", "apiMode", "apiSource", "keyIndex", "keyRing"].map((k) => [k, row[k]]))));
   });
 }
 function restoreBackup(rows, store2) {
@@ -3968,19 +4381,19 @@ function restoreBackup(rows, store2) {
 }
 
 // src/preset.js
-var ctx6 = null;
+var ctx7 = null;
 var cleanup = () => {
 };
 var presetProtection = {
   get supported() {
-    return typeof ctx6?.chatCompletionSettings?.bind_preset_to_connection === "boolean";
+    return typeof ctx7?.chatCompletionSettings?.bind_preset_to_connection === "boolean";
   },
   get enabled() {
-    return this.supported && !ctx6.chatCompletionSettings.bind_preset_to_connection;
+    return this.supported && !ctx7.chatCompletionSettings.bind_preset_to_connection;
   },
   setEnabled(enabled) {
     if (!this.supported || typeof enabled !== "boolean") return false;
-    ctx6.chatCompletionSettings.bind_preset_to_connection = !enabled;
+    ctx7.chatCompletionSettings.bind_preset_to_connection = !enabled;
     const checkbox = document.getElementById("bind_preset_to_connection");
     if (checkbox) checkbox.checked = !enabled;
     store.options.presetApiProtectionInitialized = true;
@@ -3990,7 +4403,7 @@ var presetProtection = {
 };
 function initPresetProtection(context) {
   cleanup();
-  ctx6 = context;
+  ctx7 = context;
   const initialize = () => {
     if (!store.options.presetApiProtectionInitialized) presetProtection.setEnabled(true);
   };
@@ -4010,7 +4423,7 @@ function initPresetProtection(context) {
   cleanup = () => {
     for (const event of events) context.eventSource?.removeListener?.(event, refresh);
     document.removeEventListener("input", onNativeInput);
-    ctx6 = null;
+    ctx7 = null;
   };
   return cleanup;
 }
@@ -4020,7 +4433,7 @@ var TITLE2 = "通用钥匙API管理器";
 var TIMEOUT2 = 8e3;
 var RECHECK_MS = 10 * 60 * 1e3;
 var FOLDER = decodeURIComponent(extensionRoot.pathname.split("/").filter(Boolean).pop() || "");
-var ctx7 = null;
+var ctx8 = null;
 var git = null;
 var gitLocal = "";
 var state = { local: "", remote: "", updatable: false, notices: [], checked: false, deferred: false, error: "", busy: false, at: 0 };
@@ -4123,7 +4536,7 @@ async function gitInfo() {
   try {
     info = await getJson("/api/extensions/version", {
       method: "POST",
-      headers: ctx7.getRequestHeaders(),
+      headers: ctx8.getRequestHeaders(),
       body: JSON.stringify({ extensionName: FOLDER, global }),
       signal: timeout(2e4)
     });
@@ -4224,10 +4637,10 @@ function updateBadges() {
 }
 async function confirm(html, ok, cancel) {
   try {
-    if (ctx7.callGenericPopup && ctx7.POPUP_TYPE) {
-      const type = cancel ? ctx7.POPUP_TYPE.CONFIRM : ctx7.POPUP_TYPE.TEXT;
-      const r = await ctx7.callGenericPopup(html, type, "", { okButton: ok, cancelButton: cancel || false, allowVerticalScrolling: true });
-      return r === (ctx7.POPUP_RESULT?.AFFIRMATIVE ?? 1) || r === true;
+    if (ctx8.callGenericPopup && ctx8.POPUP_TYPE) {
+      const type = cancel ? ctx8.POPUP_TYPE.CONFIRM : ctx8.POPUP_TYPE.TEXT;
+      const r = await ctx8.callGenericPopup(html, type, "", { okButton: ok, cancelButton: cancel || false, allowVerticalScrolling: true });
+      return r === (ctx8.POPUP_RESULT?.AFFIRMATIVE ?? 1) || r === true;
     }
   } catch {
   }
@@ -4243,10 +4656,10 @@ function noticeHtml(n, head) {
 }
 async function maybePrompt() {
   const u = meta();
-  const pending2 = state.updatable && majorNoticeToPrompt(state.notices, state.local, u.dismissed);
-  if (pending2) {
+  const pending3 = state.updatable && majorNoticeToPrompt(state.notices, state.local, u.dismissed);
+  if (pending3) {
     const ok = await confirm(
-      `${noticeHtml(pending2, `${TITLE2}发现新版本 ${pending2.version}`)}<p class="avm-notice-foot">更新完成后，SillyTavern 会自动刷新页面。</p>`,
+      `${noticeHtml(pending3, `${TITLE2}发现新版本 ${pending3.version}`)}<p class="avm-notice-foot">更新完成后，SillyTavern 会自动刷新页面。</p>`,
       "更新",
       "稍后"
     );
@@ -4254,7 +4667,7 @@ async function maybePrompt() {
       await runUpdate();
       return;
     }
-    u.dismissed = [...u.dismissed, pending2.id].slice(-50);
+    u.dismissed = [...u.dismissed, pending3.id].slice(-50);
     store.save();
   }
 }
@@ -4266,7 +4679,7 @@ async function runUpdate() {
     }
     const res = await fetch("/api/extensions/update", {
       method: "POST",
-      headers: ctx7.getRequestHeaders(),
+      headers: ctx8.getRequestHeaders(),
       body: JSON.stringify({ extensionName: FOLDER, global: git.global })
     });
     if (!res.ok) throw new Error(await res.text() || res.statusText);
@@ -4286,7 +4699,7 @@ async function showChangelog() {
   await confirm(`<div class="avm-root avm-notice"><h3>${TITLE2} 更新日志</h3>${body}</div>`, "关闭", "");
 }
 function initUpdates(context) {
-  ctx7 = context;
+  ctx8 = context;
   setTimeout(() => recheckIfOld(0), 6e3);
   document.addEventListener("click", (e) => {
     if (e.target.closest?.("#extensions-settings-button")) recheckIfOld();
@@ -4305,7 +4718,7 @@ var normalizeTheme = (value) => THEMES.some(([name]) => name === value) ? value 
 function applyTheme() {
   document.documentElement.dataset.avmTheme = normalizeTheme(store.options.theme);
 }
-var ctx8 = null;
+var ctx9 = null;
 var root = null;
 var view = "list";
 var editId = null;
@@ -4354,7 +4767,7 @@ async function copy(text2, what) {
 }
 async function confirmDialog(title, text2) {
   try {
-    if (ctx8.Popup?.show?.confirm) return !!await ctx8.Popup.show.confirm(title, text2);
+    if (ctx9.Popup?.show?.confirm) return !!await ctx9.Popup.show.confirm(title, text2);
   } catch {
   }
   return window.confirm(`${title}
@@ -4423,6 +4836,7 @@ function fillTip() {
         <span>要填进插件：点插件里的地址或密钥框，框边会出现钥匙按钮，点它选配置就行</span>
     </div>`;
 }
+var switching = /* @__PURE__ */ new Set();
 function card(p, bindings) {
   const out = store.isOutOfSync(p);
   const synced = p.stRef && !out;
@@ -4455,7 +4869,7 @@ function card(p, bindings) {
                 <button type="button" class="avm-icon-btn" data-act="move-up" title="上移" aria-label="上移 ${esc(p.name)}"><i class="fa-solid fa-chevron-up"></i></button>
                 <button type="button" class="avm-icon-btn" data-act="move-down" title="下移" aria-label="下移 ${esc(p.name)}"><i class="fa-solid fa-chevron-down"></i></button>
             </span>` : ""}
-            <button type="button" class="avm-icon-btn" data-act="edit" title="编辑" aria-label="编辑 ${esc(p.name)}"><i class="fa-solid fa-pen"></i></button>
+            <button type="button" class="avm-icon-btn" ${switching.has(p.id) ? "disabled" : ""} data-act="edit" title="编辑" aria-label="编辑 ${esc(p.name)}"><i class="fa-solid fa-pen"></i></button>
             ${armedDelete === p.id ? `<button type="button" class="avm-btn is-confirm" data-act="card-delete" title="再点一次删除" aria-label="确认删除 ${esc(p.name)}"><i class="fa-solid fa-trash"></i>确认删除</button>` : `<button type="button" class="avm-icon-btn is-danger" data-act="card-delete" title="删除" aria-label="删除 ${esc(p.name)}"><i class="fa-solid fa-trash"></i></button>`}`}
         </div>
         <div class="avm-card-fields">
@@ -4466,6 +4880,7 @@ function card(p, bindings) {
                 <i class="fa-solid fa-key"></i><span class="avm-mono">${esc(keyText || "—")}</span><i class="fa-regular fa-copy avm-field-copy"></i>
             </button>
         </div>
+        ${keyPicker(p, selecting || switching.has(p.id))}
         ${badges || p.tags.length ? `<div class="avm-card-meta">${badges}${p.tags.map((x) => `<span class="avm-tag">#${esc(x)}</span>`).join("")}</div>` : ""}
         <div class="avm-card-actions">
             <button type="button" class="avm-btn is-primary" data-act="sync" ${(p.key || p.stRef && !p.stMissing || p.proxyRef && !p.proxyMissing) && !active ? "" : "disabled"} title="${active ? "酒馆已经在用这个配置" : "按此配置的「在酒馆里怎么用」设置启用"}">
@@ -4493,7 +4908,7 @@ function testSection(p) {
             </button>
             ${status}
         </div>
-        <span class="avm-hint">只请求一次模型列表来验证地址和密钥，不会生成内容，不消耗额度。连上后模型可以在下面的「模型」框里直接选。</span>
+        <span class="avm-hint">这里只获取模型列表。取不到列表时，也可以手填模型并保存。</span>
     </div>`;
 }
 function listView() {
@@ -4558,11 +4973,7 @@ function batchFoot(list) {
 function editView() {
   const p = editId ? store.get(editId) : null;
   const v = p || { name: "", url: "", key: "", model: "", tags: [], note: "", syncTarget: "", keyHint: "", stRef: null };
-  const slots = st.secretKeys();
-  const current2 = v.syncTarget;
-  if (current2 && !slots.includes(current2)) slots.unshift(current2);
-  const bindings = p ? store.bindingsFor(p.id) : [];
-  const keyPlaceholder = !v.key && v.stRef ? `酒馆里已保存（${v.keyHint || "掩码"}），原文不可见` : "sk-...";
+  const route = routeFor(v);
   const models = probeState ? probeState.models || [] : p?.models || [];
   return `
         <div class="avm-subhead">
@@ -4578,16 +4989,11 @@ function editView() {
             <label class="avm-label">名称
                 <input name="name" type="text" value="${esc(v.name)}" placeholder="留空则用网站域名">
             </label>
-            <label class="avm-label">API 地址
-                <input name="url" type="text" inputmode="url" value="${esc(v.url)}" placeholder="https://api.openai.com/v1" spellcheck="false">
+            ${routeFields(v)}
+            <label class="avm-label"><span data-role="address-title">${route.slot ? "API 地址" : "代理服务器 URL"}</span>
+                <input name="url" data-default-url="${esc(route.slot && route.slot !== "api_key_custom" ? st.providerUrl(route.slot) : "")}" type="text" inputmode="url" value="${esc(v.url)}" placeholder="https://api.openai.com/v1" spellcheck="false">
             </label>
-            <label class="avm-label">密钥
-                <span class="avm-input-group">
-                    <input name="key" type="text" class="avm-masked" value="${esc(v.key)}" placeholder="${esc(keyPlaceholder)}" spellcheck="false" autocomplete="off" autocapitalize="off" data-lpignore="true" data-1p-ignore data-bwignore data-form-type="other">
-                    <button type="button" class="avm-icon-btn" data-act="toggle-key" title="显示 / 隐藏" aria-label="显示或隐藏密钥"><i class="fa-solid fa-eye"></i></button>
-                    ${!v.key && v.stRef ? '<button type="button" class="avm-icon-btn" data-act="reveal" title="尝试从酒馆读取原文" aria-label="从酒馆读取密钥原文"><i class="fa-solid fa-unlock"></i></button>' : ""}
-                </span>
-            </label>
+            ${keyFields(v)}
             ${testSection(p)}
             <div class="avm-grid2">
                 <div class="avm-label">模型（可选）
@@ -4601,15 +5007,6 @@ function editView() {
                     <input name="tags" type="text" value="${esc(v.tags.join(", "))}" placeholder="主力, 翻译, 备用">
                 </label>
             </div>
-            <label class="avm-label">在酒馆里怎么用
-                <select name="syncTarget">
-                    <option value="" ${current2 ? "" : "selected"}>反向代理预设（推荐）</option>
-                    <optgroup label="高级：写进下面的 API 密钥栏">
-                        ${slots.map((k) => `<option value="${esc(k)}" ${k === current2 ? "selected" : ""}>${esc(st.providerName(k))} 密钥</option>`).join("")}
-                    </optgroup>
-                </select>
-                <span class="avm-hint">默认存成酒馆「反向代理 → 代理预设」里的一项，点「用于酒馆」就是在下拉框里选中它。酒馆当前的聊天补全来源是「自定义（兼容 OpenAI）」时，会直接填进它的端点和密钥，来源保持不变。只有直接用官方 API、不走反代时，才需要选下面的密钥栏。</span>
-            </label>
             <label class="avm-label">备注
                 <textarea name="note" rows="2" placeholder="额度、到期时间、用途……">${esc(v.note)}</textarea>
             </label>
@@ -4653,6 +5050,7 @@ function importView() {
             <span class="avm-row-text">
                 <span class="avm-row-name">${esc(it.name)}${it.active ? " · 酒馆在用" : ""}</span>
                 ${sourceNamesHtml(it)}
+                ${it.apiSource ? `<span class="avm-row-sub">${esc(st.providerName("api_key_" + it.apiSource))} · ${it.proxyRef ? "反向代理" : it.apiSource === "custom" ? "自定义端点" : "密钥"}${it.proxyModel || it.connectionModel ? " · " + esc(it.proxyModel || it.connectionModel) : ""}</span>` : ""}
                 ${it.model ? `<span class="avm-row-sub">${esc(it.model)}</span><span class="avm-row-sub">${esc(detail)}</span>` : `<span class="avm-row-sub">${esc(it.source)} · ${esc(tail)}${it.copies > 1 ? " · 相同密钥 " + it.copies + " 份" : ""}</span>`}
                 ${label ? `<small>${esc(label)}</small>` : ""}
             </span><span class="avm-badge${it.blocked ? " is-warn" : ""}">${esc(status)}</span></label>`;
@@ -4693,7 +5091,7 @@ function settingsView() {
                     <button type="button" class="avm-btn" data-act="export-backup" ${backupBusy || !store.profiles.length ? "disabled" : ""}><i class="fa-solid fa-download"></i>导出备份</button>
                     <button type="button" class="avm-btn" data-act="restore-backup" ${backupBusy ? "disabled" : ""}><i class="fa-solid fa-file-arrow-up"></i>从文件恢复</button>
                 </div>
-                <small>备份文件含明文密钥，请私下保管。恢复时合并到当前列表，跳过相同配置。</small>
+                <small>备份文件含所有密钥原文和备注，请私下保管。恢复时合并到当前列表，跳过相同配置。</small>
                 <div role="status">${backupMessage ? `<small>${esc(backupMessage)}</small>` : ""}</div>
                 ${backupSkipped.length ? `<details><summary>查看未备份的 ${backupSkipped.length} 项</summary><ul>${backupSkipped.map((n) => `<li>${esc(n)}</li>`).join("")}</ul></details>` : ""}
             </fieldset>
@@ -4715,7 +5113,7 @@ function settingsView() {
             ${row("autoFillBound", "自动填入已绑定的配置", "框是空的、之前在这里用过某个配置时，一点进去就自动填好")}
             ${row("capture", "发现新密钥时提示保存", "酒馆新增密钥或反向代理预设、插件保存可识别的 API 配置、手动填写新密钥时，弹窗询问是否新增。开启自动导入会跳过弹窗。")}
             ${row("autoImport", "自动导入新密钥", "开启后直接收录可识别的新配置，跳过保存弹窗。启动时也会检查已有配置，曾从管理器删除的记录会跳过。")}
-            ${row("autoSync", "改动自动同步回去", "在管理器里改了密钥、地址或名称，保存时同步更新酒馆里对应的密钥和用到它的扩展设置")}
+            ${row("autoSync", "改动自动同步回去", "保存改动时更新酒馆和扩展。主动切换密钥时，已绑定插件始终跟随。")}
             ${row("autoConnect", "启动后自动连接 API", "重新进入酒馆后，如果没有连上，自动按一次上次成功连接时的「连接」按钮（只在接口和来源没变时，最多试 3 次）")}
             <div class="avm-switch-row">
                 <span><b>清理酒馆里重复的密钥</b><small>每组保留一份，优先保留正在用的密钥。「仅保存模型」引用的记录也会保留。只有酒馆允许读取密钥原文时才能比对。</small></span>
@@ -4894,32 +5292,56 @@ async function startImport() {
 function readForm(form) {
   const f = new FormData(form);
   const get = (k) => String(f.get(k) || "").trim();
+  const saved = editId && store.get(editId);
+  const target2 = form.elements.syncTarget.value;
+  const source = form.elements.apiSource.value;
   return {
     name: get("name"),
     url: get("url") ? normalizeUrl(get("url")) : "",
-    key: get("key"),
+    ...readKeys(form, saved),
+    apiMode: form.elements.apiMode.value,
+    apiSource: source.startsWith("slot:") ? "" : source,
     model: get("model"),
     tags: parseTags(get("tags")),
     note: String(f.get("note") || ""),
-    syncTarget: get("syncTarget")
+    syncTarget: target2,
+    proxyProtocol: !target2 && ["openai", "makersuite"].includes(source) ? source : ""
   };
 }
 async function saveForm(form) {
   const data = readForm(form);
   const savingId = editId;
   const existing = editId && store.get(editId);
+  if (existing && switching.has(existing.id)) return toastr.warning("正在切换，请稍候", TITLE3);
+  if (data.keyRing.length > 1 && data.keyRing.some((k) => !k.value)) return toastr.warning("请填好每一把密钥，或移除空行", TITLE3);
+  if (new Set(data.keyRing.map((k) => k.value)).size !== data.keyRing.length) return toastr.warning("这条配置里有重复密钥", TITLE3);
+  const error = st.proxyTargetError(data);
+  if (error) return toastr.warning(error, TITLE3);
+  const keySwitch = existing && existing.key !== data.key && (existing.keyRing.length > 1 || data.keyRing.length > 1);
+  const sameDestination = existing && data.url === normalizeUrl(existing.url) && data.name === existing.name && data.model === existing.model && data.syncTarget === routeFor(existing).slot && data.apiSource === routeFor(existing).source;
+  const keyOnly = keySwitch && sameDestination;
+  const metadataOnly = sameDestination && data.key === existing.key;
+  if (existing && data.url === normalizeUrl(existing.url)) data.url = existing.url;
+  if (existing && data.syncTarget !== routeFor(existing).slot) {
+    if (!data.key && existing.stRef) return toastr.warning("更换连接方式前，请先补填密钥原文", TITLE3);
+    Object.assign(data, { proxyRef: null, proxyMissing: false, stRef: null, stMissing: false, keyHint: "", syncedHash: "" });
+    for (const row of data.keyRing) delete row.ref;
+  }
   if (!data.url && !data.key && !existing?.stRef) {
     toastr.warning("地址和密钥至少填一个", TITLE3);
     return;
   }
-  const dup = findDuplicate(store.profiles.filter((p2) => p2.id !== editId), data);
+  const dup = !metadataOnly && findDuplicate(store.profiles.filter((p2) => p2.id !== editId), data);
   if (dup && !await confirmDialog("有重复的配置", `「${dup.name}」已经是同一个${data.key ? "密钥" : "地址"}，还要再存一份吗？`)) return;
   if (form !== root.querySelector('[data-role="editor"]') || editId !== savingId) return;
-  if (existing && !data.key && existing.stRef) delete data.key;
+  if (existing && !data.key && existing.stRef) {
+    data.key = existing.key;
+    data.keyRing[0].value = existing.key;
+  }
   if (testedDraftMatches(form)) Object.assign(data, { models: probeState.models, modelsAt: Date.now(), health: probeState.health });
   const typedName = !!data.name && data.name !== existing?.name;
   if (typedName || !data.name) data.nameAuto = !data.name;
-  if (existing) {
+  if (existing && !keySwitch && !metadataOnly) {
     try {
       linkExtensionsFor(existing.id);
     } catch (err) {
@@ -4927,32 +5349,54 @@ async function saveForm(form) {
     }
   }
   if (!existing && draftFavs.length) data.favModels = draftFavs;
+  if (existing && !metadataOnly) switching.add(existing.id);
   const p = store.upsert({ ...data, id: editId || void 0 });
   go("list");
-  let pushed = [];
+  if (metadataOnly) return toastr.success("已保存配置", TITLE3, { timeOut: 1600 });
+  await syncSaved(p, { isNew: !existing, keySwitch, keyOnly });
+}
+async function switchKey(select) {
+  const p = store.get(select.closest("[data-id]").dataset.id);
+  const index = Number(select.value);
+  if (!p || selecting || switching.has(p.id) || p.keyIndex === index || !p.keyRing[index]?.value) return;
+  switching.add(p.id);
+  store.upsert({ id: p.id, ...keySelection(p, index) });
+  await syncSaved(p, { keySwitch: true, keyOnly: true });
+}
+async function syncSaved(p, { isNew = false, keySwitch = false, keyOnly = false }) {
+  const pushed = [];
   try {
-    pushed = await pushProfile(p, { isNew: !existing });
-    if (store.options.autoSync) {
-      const n = await syncProfileFields(p.id);
+    if (keySwitch) {
+      const n = pushToExtensions(p, keyOnly);
+      store.save();
+      if (n) pushed.push(`${n} 个扩展的设置`);
+    }
+    if (store.options.autoSync || keySwitch) {
+      const n = await syncProfileFields(p.id, { keysOnly: keyOnly });
       if (n) pushed.push(`${n} 个打开着的插件输入框`);
     }
+    pushed.push(...await pushProfile(p, { isNew, keySwitch }));
   } catch (err) {
     toastr.error(`已保存，但同步失败：${esc(err.message || String(err))}`, TITLE3);
     return;
+  } finally {
+    switching.delete(p.id);
+    if (view === "list") render2();
   }
-  toastr.success(pushed.length ? `已保存「${esc(p.name)}」，并更新了${esc(pushed.join("、"))}` : `已保存「${esc(p.name)}」`, TITLE3, { timeOut: 2200 });
+  const action = keySwitch ? "已切换密钥" : "已保存";
+  toastr.success(`${action}「${esc(p.name)}」${pushed.length ? "，并更新了" + esc(pushed.join("、")) : ""}`, TITLE3, { timeOut: 2200 });
 }
 function editorDraft(form) {
   const data = readForm(form);
   const saved = editId && store.get(editId);
   if (!saved) return data;
   const sameKey = data.key === saved.key || !data.key && !!saved.stRef;
-  if (sameKey && (data.url || "") === (saved.url || "")) return { ...saved, ...data, key: data.key || saved.key };
+  if (sameKey && data.syncTarget === saved.syncTarget && data.apiSource === saved.apiSource && data.proxyProtocol === saved.proxyProtocol && (data.url || "") === (saved.url || "")) return { ...saved, ...data, key: data.key || saved.key };
   return { ...data, key: data.key || (sameKey ? saved.key : ""), stRef: sameKey ? saved.stRef : null, stMissing: saved.stMissing };
 }
 function probeSignature(form) {
   const p = editorDraft(form);
-  return JSON.stringify([p.url, readForm(form).key, p.syncTarget, p.stRef?.key, p.stRef?.id, !!p.stMissing]);
+  return JSON.stringify([p.url, readForm(form).key, p.apiSource, p.syncTarget, p.proxyProtocol, p.stRef?.key, p.stRef?.id, !!p.stMissing]);
 }
 function invalidateEditorTest() {
   editorEpoch++;
@@ -5038,7 +5482,7 @@ function toggleFavModel(model) {
   const p = editId && store.get(editId);
   if (p) {
     p.favModels = next2;
-    ctx8.saveSettingsDebounced();
+    ctx9.saveSettingsDebounced();
   } else {
     draftFavs = next2;
   }
@@ -5126,7 +5570,7 @@ function bindingsBlock(p) {
 async function askAlias(current2, fallback) {
   let name = null;
   try {
-    if (ctx8.Popup?.show?.input) name = await ctx8.Popup.show.input("改名 / 备注", `留空恢复为：${fallback}`, current2 || "");
+    if (ctx9.Popup?.show?.input) name = await ctx9.Popup.show.input("改名 / 备注", `留空恢复为：${fallback}`, current2 || "");
     else name = window.prompt(`改名 / 备注（留空恢复为：${fallback}）`, current2 || "");
   } catch {
   }
@@ -5341,11 +5785,32 @@ async function onClick(e) {
       }
       return;
     }
+    case "open-keys":
+      closeModelMenu();
+      form.dataset.keyStamp = hashKey(selectedInput(form).value.trim());
+      return openKeys(form);
+    case "done-keys":
+      if (closeKeys(form, true) && form.dataset.keyStamp !== hashKey(selectedInput(form).value.trim())) invalidateEditorTest();
+      return;
+    case "cancel-keys":
+      return closeKeys(form);
+    case "add-key":
+      return addKey(form);
+    case "remove-key":
+      return removeKey(form, el);
     case "toggle-key": {
-      const input = form?.querySelector('[name="key"]');
-      if (!input) return;
-      const masked = input.classList.toggle("avm-masked");
-      el.querySelector("i").className = `fa-solid ${masked ? "fa-eye" : "fa-eye-slash"}`;
+      const input = el.closest(".avm-key-row").querySelector("[name=key]");
+      if (!input.value && el.parentElement.querySelector("[data-act=reveal]")) return toastr.warning("只有酒馆掩码，点解锁按钮尝试读取原文", TITLE3);
+      const show = input.type === "password";
+      input.type = show ? "text" : "password";
+      if (show) {
+        input.focus({ preventScroll: true });
+        input.setSelectionRange(0, 0);
+        input.scrollLeft = 0;
+      }
+      el.setAttribute("aria-pressed", String(show));
+      el.setAttribute("aria-label", show ? "隐藏这把密钥" : "查看这把密钥");
+      el.querySelector("i").className = show ? "fa-solid fa-eye-slash" : "fa-solid fa-eye";
       return;
     }
     case "reveal": {
@@ -5355,7 +5820,8 @@ async function onClick(e) {
       const key = cur && await resolveKey(cur);
       if (epoch !== editorEpoch || form !== root.querySelector('[data-role="editor"]') || signature !== probeSignature(form)) return;
       if (key) {
-        form.querySelector('[name="key"]').value = key;
+        el.closest(".avm-key-row").querySelector("[name=key]").value = key;
+        el.closest(".avm-key-row").querySelector(".avm-key-tail").textContent = keyTail(key);
         invalidateEditorTest();
         toastr.success("已从酒馆读到密钥原文", TITLE3, { timeOut: 1500 });
       } else {
@@ -5367,7 +5833,10 @@ async function onClick(e) {
       const { url, key } = parseCredentialText(form.querySelector('[data-role="paste"]').value);
       if (!url && !key) return toastr.warning("没认出地址或密钥", TITLE3);
       if (url) form.querySelector('[name="url"]').value = url;
-      if (key) form.querySelector('[name="key"]').value = key;
+      if (key) {
+        selectedInput(form).value = key;
+        updateSummary(form);
+      }
       invalidateEditorTest();
       const name = form.querySelector('[name="name"]');
       if (!name.value && url) name.placeholder = hostOf(url);
@@ -5473,7 +5942,7 @@ async function onClick(e) {
         let protectedCount = 0;
         for (const g of groups) {
           const before = g.drop.length;
-          g.drop = g.drop.filter((s) => !modelUsesSecret(ctx8.extensionSettings, g.key, s.id));
+          g.drop = g.drop.filter((s) => !modelUsesSecret(ctx9.extensionSettings, g.key, s.id));
           protectedCount += before - g.drop.length;
         }
         const n = groups.reduce((sum, g) => sum + g.drop.length, 0);
@@ -5487,7 +5956,7 @@ async function onClick(e) {
           `每组保留一份（正在用的优先），并保留「仅保存模型」引用的密钥。其余 ${n} 份将从酒馆的「管理密钥」里删除。`
         );
         if (!ok) return;
-        const cmProfiles = ctx8.extensionSettings?.connectionManager?.profiles || [];
+        const cmProfiles = ctx9.extensionSettings?.connectionManager?.profiles || [];
         let done = 0;
         let failed = 0;
         dedupeJob.total = n;
@@ -5508,7 +5977,7 @@ async function onClick(e) {
           done += ids.size;
           failed += r.failed.length;
         }
-        ctx8.saveSettingsDebounced();
+        ctx9.saveSettingsDebounced();
         store.save();
         await reconcile();
         if (failed) toastr.warning(`已删除 ${n - failed} 个重复的密钥，${failed} 个没删掉，可以再点一次「检查」`, TITLE3, { timeOut: 6e3 });
@@ -5577,6 +6046,11 @@ async function onClick(e) {
   }
 }
 function onInput(e) {
+  if (e.target.dataset.role === "filter-keys") return filterKeys(e.target.form);
+  if (drawerOpen(root)) {
+    if (e.target.name === "key") e.target.parentElement.querySelector(".avm-key-tail").textContent = keyTail(e.target.value);
+    return;
+  }
   if (e.target.dataset.role === "fab-size") {
     fabSizeEditing = true;
     const size = normalizeFabSize(Number(e.target.value));
@@ -5597,6 +6071,7 @@ function onInput(e) {
 }
 function onChange2(e) {
   const t = e.target;
+  if (drawerOpen(root)) return;
   if (t.dataset.role === "backup-file") {
     const file = t.files?.[0];
     t.value = "";
@@ -5630,7 +6105,9 @@ function onChange2(e) {
     if (focused) root.querySelector('[data-role="fab-size"]')?.focus({ preventScroll: true });
     return;
   }
-  if (view === "edit" && ["url", "key", "syncTarget"].includes(t.name)) invalidateEditorTest();
+  if (t.dataset.role === "key-switch") return void switchKey(t);
+  if (view === "edit" && ["apiSource", "syncTarget"].includes(t.name)) changeRoute(t.form, t.name === "apiSource");
+  if (view === "edit" && ["url", "key", "activeKey", "apiSource", "syncTarget"].includes(t.name)) invalidateEditorTest();
   if (t.dataset.opt) store.setOption(t.dataset.opt, t.checked);
   if (t.dataset.pick !== void 0 && importState) {
     const i = Number(t.dataset.pick);
@@ -5770,6 +6247,7 @@ function openPanel2() {
   updateFab();
 }
 function closePanel() {
+  if (drawerOpen(root)) return closeKeys(root.querySelector("[data-role=editor]"));
   closeModelMenu();
   root.classList.remove("is-open");
   root.setAttribute("aria-hidden", "true");
@@ -5782,7 +6260,7 @@ function togglePanel() {
   else openPanel2();
 }
 function initPanel(context) {
-  ctx8 = context;
+  ctx9 = context;
   applyTheme();
   root = document.createElement("div");
   root.setAttribute("role", "region");
@@ -5832,13 +6310,15 @@ function initPanel(context) {
   root.addEventListener("change", onChange2);
   root.addEventListener("submit", (e) => {
     e.preventDefault();
+    if (drawerOpen(root)) return;
     saveForm(e.target).catch((err) => console.error("[API Vault]", err));
   });
   root.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
       e.preventDefault();
       e.stopPropagation();
-      if (modelSheetOpen()) closeModelMenu();
+      if (drawerOpen(root)) closeKeys(root.querySelector("[data-role=editor]"));
+      else if (modelSheetOpen()) closeModelMenu();
       else if (view !== "list") go("list");
       else closePanel();
     }
@@ -5875,13 +6355,13 @@ var BUTTONS = {
 };
 var DELAYS = [4e3, 8e3, 15e3];
 var WAIT_RESULT = 12e3;
-var ctx9 = null;
+var ctx10 = null;
 var attempt = 0;
 var timer = 0;
 var started = false;
 var stopped = false;
-var live = () => globalThis.SillyTavern?.getContext?.() || ctx9;
-var storage = () => ctx9?.accountStorage || globalThis.localStorage;
+var live = () => globalThis.SillyTavern?.getContext?.() || ctx10;
+var storage = () => ctx10?.accountStorage || globalThis.localStorage;
 function current() {
   const c = live();
   const api = c?.mainApi;
@@ -5936,7 +6416,7 @@ function tryConnect() {
   next();
 }
 function initAutoConnect(context) {
-  ctx9 = context;
+  ctx10 = context;
   const { eventSource, eventTypes } = context;
   if (eventTypes?.ONLINE_STATUS_CHANGED) {
     eventSource.on(eventTypes.ONLINE_STATUS_CHANGED, (status) => {
@@ -5993,9 +6473,9 @@ function addSettingsDrawer() {
   box.querySelector("[data-avm-open]").addEventListener("click", () => openPanel2());
   host.append(box);
 }
-function registerSlashCommand(ctx10) {
+function registerSlashCommand(ctx11) {
   try {
-    ctx10.registerSlashCommand?.("apivault", () => {
+    ctx11.registerSlashCommand?.("apivault", () => {
       togglePanel();
       return "";
     }, ["apimgr"], "– 打开 / 关闭通用钥匙API管理器", true, true);
@@ -6004,24 +6484,24 @@ function registerSlashCommand(ctx10) {
   }
 }
 async function init() {
-  const ctx10 = SillyTavern.getContext();
-  store.init(ctx10);
-  initPresetProtection(ctx10);
-  st.init(ctx10);
-  proxy.init(ctx10);
-  initSync(ctx10);
+  const ctx11 = SillyTavern.getContext();
+  store.init(ctx11);
+  initPresetProtection(ctx11);
+  st.init(ctx11);
+  proxy.init(ctx11);
+  initSync(ctx11);
   initCapture(saveCaptured);
   primeCapture();
-  initProbe(ctx10);
-  initPanel(ctx10);
+  initProbe(ctx11);
+  initPanel(ctx11);
   initFill({ openPanel: openPanel2 });
   addMenuEntry();
   addSettingsDrawer();
-  registerSlashCommand(ctx10);
-  initUpdates(ctx10);
-  initAutoConnect(ctx10);
+  registerSlashCommand(ctx11);
+  initUpdates(ctx11);
+  initAutoConnect(ctx11);
   document.getElementById("extensionsMenuButton")?.addEventListener("click", () => setTimeout(updateBadges, 0));
-  const { eventSource, eventTypes } = ctx10;
+  const { eventSource, eventTypes } = ctx11;
   const on = (name, fn) => eventTypes?.[name] && eventSource.on(eventTypes[name], fn);
   on("MAIN_API_CHANGED", () => store.notify());
   on("CHATCOMPLETION_SOURCE_CHANGED", () => store.notify());

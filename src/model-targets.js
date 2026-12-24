@@ -51,7 +51,7 @@ export function scanModelTargets(targets, secrets, proxies, canView, readFailed)
         const name = text(t.name) || text(t.model);
         const api = targetSource(t);
         const item = {
-            ref, source: '仅保存模型', name, realName: name, model: text(t.model), provider: api,
+            ref, source: '仅保存模型', name, realName: name, model: text(t.model), provider: api, apiMode: t.mode, apiSource: api,
             url: '', key: '', keyHint: '', stRef: null, proxyRef: null, extRefs: [],
         };
         rows.set(ref, item);

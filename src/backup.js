@@ -10,6 +10,10 @@ function portable(p) {
     return {
         name: p.name, url: p.url, key: p.key, model: p.model, note: p.note,
         syncTarget: p.syncTarget || ((!p.key || !p.url) && p.stRef?.key) || '',
+        proxyProtocol: p.proxyProtocol || '',
+        apiMode: p.apiMode || 'cc', apiSource: p.apiSource || '',
+        keyIndex: p.keyIndex || 0,
+        keyRing: (p.keyRing || [{ value: p.key }]).map(r => ({ value: r.value, note: r.note || '' })),
         tags: [...p.tags], favModels: [...p.favModels],
     };
 }
@@ -36,6 +40,7 @@ export async function makeBackup(profiles, secrets) {
                 continue;
             }
         }
+        data.keyRing[data.keyIndex].value = data.key;
         if (data.key || data.url) entries.push(data);
         else skipped.push(data.name);
     }
@@ -52,10 +57,14 @@ export function readBackup(text) {
     return data.profiles.map((row, i) => {
         if (!row || !textFields.every(k => typeof row[k] === 'string')
             || !listFields.every(k => Array.isArray(row[k]) && row[k].every(v => typeof v === 'string'))
+            || (row.keyRing !== undefined && (!Array.isArray(row.keyRing)
+                || !Number.isInteger(row.keyIndex) || row.keyRing[row.keyIndex]?.value !== row.key
+                || row.keyRing.some(k => typeof k?.value !== 'string' || typeof k.note !== 'string'
+                    || (row.keyRing.length > 1 && !k.value.trim()))))
             || !(row.url.trim() || row.key.trim())) {
             throw new Error(`第 ${i + 1} 项配置不完整，已取消恢复。`);
         }
-        return portable(createProfile(Object.fromEntries([...textFields, ...listFields].map(k => [k, row[k]]))));
+        return portable(createProfile(Object.fromEntries([...textFields, ...listFields, 'proxyProtocol', 'apiMode', 'apiSource', 'keyIndex', 'keyRing'].map(k => [k, row[k]]))));
     });
 }
 

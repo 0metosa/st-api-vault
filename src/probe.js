@@ -1,7 +1,6 @@
-// Connection test the way ST's own "Connect" button does it: one GET /models.
+// Connection test by listing models through the provider's status endpoint.
 // A model list confirms this endpoint responds; it does not prove every model can generate.
-// Requests go through SillyTavern's server first (no browser CORS), and fall back to a
-// direct fetch, which also tells us the real HTTP status when ST only reports "error".
+// Local Google proxies must stay on the server. Other providers may retry directly.
 import { store } from './store.js';
 import { st } from './st.js';
 import { resolveKey } from './sync.js';
@@ -115,7 +114,7 @@ function stSecretBody(p) {
 }
 
 function credentials(p) {
-    return JSON.stringify([p.url || '', p.key || '', p.stRef?.key || '', p.stRef?.id ?? null, !!p.stMissing]);
+    return JSON.stringify([p.url || '', p.key || '', p.syncTarget || '', p.apiMode || 'cc', p.apiSource || '', p.proxyProtocol || '', p.stRef?.key || '', p.stRef?.id ?? null, !!p.stMissing]);
 }
 
 function save(p, token, patch) {
@@ -138,6 +137,8 @@ export async function probe(profile) {
     if (p.id) latestProbe.set(p.id, token);
     const t0 = performance.now();
     try {
+        const mismatch = st.proxyTargetError(p);
+        if (mismatch) throw new ProbeError(mismatch);
         // Editor drafts carry the key being typed, which may differ from the saved one.
         const key = p.key || await resolveKey(p);
         if (key) p.key = key;
@@ -148,6 +149,13 @@ export async function probe(profile) {
         if (!key && p.stRef && !p.stMissing) {
             models = await modelsViaST(stSecretBody(p));
             via = '酒馆保存的密钥';
+        } else if (st.localProxyInfo(p).source === 'claude') {
+            throw new ProbeError('酒馆不支持通过 Claude 反向代理获取模型列表，请直接填写模型后在酒馆测试。');
+        } else if (st.localGoogleProxy(p)) {
+            // Let the ST server resolve localhost and select its configured Gemini API version.
+            // A direct retry from a phone would send the proxy password to the phone instead.
+            models = await modelsViaST({ chat_completion_source: 'makersuite', reverse_proxy: base, proxy_password: key });
+            via = 'Google AI Studio 反向代理';
         } else {
             const bases = baseCandidates(p.url);
             if (!bases.length) throw new ProbeError('没有填写地址');
