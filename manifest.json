@@ -1,12 +1,13 @@
 {
-    "display_name": "通用钥匙API管理器",
+    "display_name": "通用钥匙API管理器 · Go 适配版",
     "loading_order": 100,
     "requires": [],
     "optional": [],
     "js": "index.js",
     "css": "style.css",
-    "author": "z7371982-ui",
-    "version": "0.2.20",
-    "homePage": "https://github.com/z7371982-ui/st-api-vault",
-    "update_branch": "main"
+    "author": "z7371982-ui（原作者） / 0metosa（Go 适配）",
+    "version": "0.2.20-go.1",
+    "homePage": "https://github.com/0metosa/st-api-vault",
+    "update_branch": "main",
+    "auto_update": false
 }

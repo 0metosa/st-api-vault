@@ -1,3 +1,4 @@
+import { GO, isGo, checkGo } from './go.js';
 // The manager panel: a side dock that lists profiles, edits them, imports from SillyTavern
 // and always shows which field a click on "填入" would go to.
 import { drawerOpen, openKeys, closeKeys, updateSummary, filterKeys, addKey, removeKey } from './key-drawer.js';
@@ -343,12 +344,18 @@ function editView() {
             <label class="avm-label">名称
                 <input name="name" type="text" value="${esc(v.name)}" placeholder="留空则用网站域名">
             </label>
+            ${!p ? '<button type="button" class="avm-btn" data-act="go-preset"><i class="fa-solid fa-bolt"></i> 使用 OpenCode Go</button>' : ''}
             ${routeFields(v)}
             <label class="avm-label"><span data-role="address-title">${route.slot ? 'API 地址' : '代理服务器 URL'}</span>
                 <input name="url" data-default-url="${esc(route.slot && route.slot !== 'api_key_custom' ? st.providerUrl(route.slot) : '')}" type="text" inputmode="url" value="${esc(v.url)}" placeholder="https://api.openai.com/v1" spellcheck="false">
             </label>
             ${keyFields(v)}
             ${testSection(p)}
+            <div data-role="go-tools" ${isGo(v.url)?'':'hidden'}>
+                <button class="avm-btn" type="button" data-act="go-check">验证 Go 密钥</button>
+                <span class="avm-hint">选择模型后验证，会发送一条简短编程问题并消耗少量额度。Go 面向编程代理。</span>
+                <div role="status" data-role="go-result"></div>
+            </div>
             <div class="avm-grid2">
                 <div class="avm-label">模型（可选）
                     <div class="avm-combo" data-role="model-combo">
@@ -1272,12 +1279,51 @@ async function onClick(e) {
         case 'parse': {
             const { url, key } = parseCredentialText(form.querySelector('[data-role="paste"]').value);
             if (!url && !key) return toastr.warning('没认出地址或密钥', TITLE);
-            if (url) form.querySelector('[name="url"]').value = url;
+            if (url) {
+                form.querySelector('[name="url"]').value = url;
+                form.querySelector('[data-role="go-tools"]').hidden=!isGo(url);
+            }
             if (key) { selectedInput(form).value = key; updateSummary(form); }
             invalidateEditorTest();
             const name = form.querySelector('[name="name"]');
             if (!name.value && url) name.placeholder = hostOf(url);
             toastr.success(`识别到${[url && '地址', key && '密钥'].filter(Boolean).join('和')}`, TITLE, { timeOut: 1500 });
+            return;
+        }
+        case 'go-preset': {
+            if (!form || editId) return;
+            if (form.elements.url.value && !isGo(form.elements.url.value) && readForm(form).keyRing.some(k=>k.value)) {
+                return toastr.warning('请新建空白配置，避免把其他服务的密钥带入 Go',TITLE);
+            }
+            form.elements.apiSource.value='custom';
+            changeRoute(form,true);
+            form.elements.url.value=GO;
+            if (!form.elements.namedItem('name').value) form.elements.namedItem('name').value='OpenCode Go';
+            form.elements.url.dispatchEvent(new Event('input',{bubbles:true}));
+            form.querySelector('details.avm-paste').open=false;
+            form.querySelector('[data-role="go-tools"]').hidden=false;
+            invalidateEditorTest();
+            return;
+        }
+        case 'go-check': {
+            const draft=editorDraft(form);
+            if (!isGo(draft.url)) return;
+            const out=form.querySelector('[data-role="go-result"]');
+            const signal=new AbortController(), timer=setTimeout(()=>signal.abort(),45000);
+            const signature=probeSignature(form);
+            el.disabled=true;
+            out.textContent='正在验证…';
+            try {
+                const key=draft.key || (draft.stRef ? await resolveKey(draft) : '');
+                await checkGo(key,draft.model,signal.signal);
+                out.textContent='验证通过 · 收到聊天响应';
+            } catch(e) {
+                out.textContent=signal.signal.aborted?'验证超时':e.name==='Error'?e.message:'验证失败，请检查网络或代理';
+            } finally {
+                clearTimeout(timer);
+                el.disabled=false;
+                if (signature!==probeSignature(form) || draft.model!==readForm(form).model) out.textContent='';
+            }
             return;
         }
         case 'probe': return form && runEditorProbe(form);
@@ -1486,6 +1532,11 @@ async function onClick(e) {
 }
 
 function onInput(e) {
+    const form=e.target.form;
+    if (form?.matches('[data-role="editor"]')) {
+        form.querySelector('[data-role="go-tools"]').hidden=!isGo(form.elements.url.value);
+        form.querySelector('[data-role="go-result"]').textContent='';
+    }
     if (e.target.dataset.role === 'filter-keys') return filterKeys(e.target.form);
     if (drawerOpen(root)) {
         if (e.target.name === 'key') e.target.parentElement.querySelector('.avm-key-tail').textContent = keyTail(e.target.value);
@@ -1548,6 +1599,10 @@ function onChange(e) {
         return;
     }
     if (t.dataset.role === 'key-switch') return void switchKey(t);
+    if (view==='edit' && t.form?.matches('[data-role="editor"]')) {
+        t.form.querySelector('[data-role="go-tools"]').hidden=!isGo(t.form.elements.url.value);
+        t.form.querySelector('[data-role="go-result"]').textContent='';
+    }
     if (view === 'edit' && ['apiSource', 'syncTarget'].includes(t.name)) changeRoute(t.form, t.name === 'apiSource');
     if (view === 'edit' && ['url', 'key', 'activeKey', 'apiSource', 'syncTarget'].includes(t.name)) invalidateEditorTest();
     if (t.dataset.opt) store.setOption(t.dataset.opt, t.checked);

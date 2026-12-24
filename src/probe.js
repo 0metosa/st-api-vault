@@ -1,3 +1,4 @@
+import { isGo, goModels } from './go.js';
 // Connection test by listing models through the provider's status endpoint.
 // A model list confirms this endpoint responds; it does not prove every model can generate.
 // Local Google proxies must stay on the server. Other providers may retry directly.
@@ -146,7 +147,12 @@ export async function probe(profile) {
         let base = normalizeUrl(p.url);
         let via = '';
 
-        if (!key && p.stRef && !p.stMissing) {
+        if (isGo(base)) {
+            const response=await goModels(timeoutSignal(TIMEOUT));
+            if (!response.ok) throw new ProbeError(httpMessage(response.status),response.status);
+            models=checkedModels(await response.json());
+            via='Go 公开列表，未验证密钥';
+        } else if (!key && p.stRef && !p.stMissing) {
             models = await modelsViaST(stSecretBody(p));
             via = '酒馆保存的密钥';
         } else if (st.localProxyInfo(p).source === 'claude') {

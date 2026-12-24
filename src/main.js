@@ -1,3 +1,4 @@
+import { installGo } from './go.js';
 // 通用钥匙API管理器 · Universal Key — entry point.
 import { store } from './store.js';
 import { st } from './st.js';
@@ -63,6 +64,7 @@ function registerSlashCommand(ctx) {
 
 async function init() {
     const ctx = SillyTavern.getContext();
+    installGo(ctx);
     store.init(ctx);
     initPresetProtection(ctx);
     st.init(ctx);
